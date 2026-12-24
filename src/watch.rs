@@ -1,0 +1,133 @@
+//! Growth watch, uninstall leftovers, and the exclude list.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::apps;
+use crate::model::Suggestion;
+use crate::winutil::{can_modify, folder_size, local_appdata, program_data};
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Snapshot {
+    pub sizes: HashMap<String, u64>,
+}
+
+fn snap_file() -> PathBuf {
+    crate::brand::data_dir().join("sizes.json")
+}
+
+pub fn load_snapshot() -> Snapshot {
+    fs::read_to_string(snap_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_snapshot(items: &[Suggestion]) {
+    let mut sizes = HashMap::new();
+    for item in items {
+        sizes.insert(item.path.to_string_lossy().to_lowercase(), item.size);
+    }
+    let _ = fs::create_dir_all(crate::brand::data_dir());
+    let _ = fs::write(snap_file(), serde_json::to_vec_pretty(&Snapshot { sizes }).unwrap_or_default());
+}
+
+#[derive(Clone, Debug)]
+pub struct Growth {
+    pub title: String,
+    pub path: PathBuf,
+    pub before: u64,
+    pub after: u64,
+}
+
+pub fn growth(items: &[Suggestion], previous: &Snapshot) -> Vec<Growth> {
+    let mut out = Vec::new();
+    for item in items {
+        let key = item.path.to_string_lossy().to_lowercase();
+        if let Some(&before) = previous.sizes.get(&key) {
+            if item.size > before + 8 * 1024 * 1024 {
+                out.push(Growth {
+                    title: item.title.clone(),
+                    path: item.path.clone(),
+                    before,
+                    after: item.size,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|g| std::cmp::Reverse(g.after.saturating_sub(g.before)));
+    out
+}
+
+pub fn excluded(path: &Path, excludes: &[String]) -> bool {
+    let p = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    excludes.iter().any(|e| {
+        let e = e.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        !e.is_empty() && (p == e || p.starts_with(&format!(r"{e}\")))
+    })
+}
+
+pub fn uninstall_leftovers() -> Vec<Suggestion> {
+    let installed: Vec<PathBuf> = {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(apps::AppsState::default()));
+        apps::run_load(state.clone());
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.apps.iter().filter_map(|a| a.location.clone()).collect()
+    };
+    let roots = [
+        PathBuf::from(r"C:\Program Files"),
+        PathBuf::from(r"C:\Program Files (x86)"),
+        local_appdata().join("Programs"),
+        program_data(),
+    ];
+    let mut out = Vec::new();
+    for root in roots {
+        for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if ["windows", "microsoft", "common files", "windowsapps", "modifiablewindowsapps"].contains(&name.as_str()) {
+                continue;
+            }
+            let known = installed.iter().any(|loc| path == *loc || loc.starts_with(&path) || path.starts_with(loc));
+            if known {
+                continue;
+            }
+            let size = folder_size(&path, None);
+            if size < 20 * 1024 * 1024 {
+                continue;
+            }
+            if !can_modify(&path) && !path.starts_with(local_appdata().join("Programs")) {
+                // Program Files is protected from DiskWise deletes. Still show it.
+            }
+            let mut item = crate::scan::folder_item(&path, size);
+            item.detail = "No installed app claims this folder. Check before removing it.".into();
+            item.selected = false;
+            if !can_modify(&path) {
+                item.options.clear();
+            } else {
+                item.action = crate::model::Action::Recycle;
+            }
+            out.push(item);
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.size));
+    out.truncate(80);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn exclude_matches_folder_and_children() {
+        let excludes = vec![r"C:\Users\me\Videos".into()];
+        assert!(excluded(Path::new(r"C:\Users\me\Videos"), &excludes));
+        assert!(excluded(Path::new(r"C:\Users\me\Videos\clip.mp4"), &excludes));
+        assert!(!excluded(Path::new(r"C:\Users\me\Video"), &excludes));
+    }
+}

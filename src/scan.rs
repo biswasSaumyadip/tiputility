@@ -97,7 +97,7 @@ fn folders() -> Vec<Suggestion> {
     let bazel = format!("_bazel_{}", std::env::var("USERNAME").unwrap_or_default());
     let mut list = vec![
         folder("scoop", "Scoop apps", user.join("scoop"), High, true,
-            "This folder is every app installed with Scoop. Moving is fine if those apps are closed. Deleting removes all of them."),
+            "This folder is every app installed with Scoop. A move also updates Scoop's root and cache paths. Close Scoop apps first. Deleting removes all of them."),
         folder("android_sdk", "Android SDK", local.join("Android"), High, true, "Close Android Studio first."),
         folder("android_home", "Android emulators and settings", user.join(".android"), Medium, true,
             "Close Android Studio and emulators first. Deleting removes your virtual devices."),
@@ -128,6 +128,9 @@ fn folders() -> Vec<Suggestion> {
     for (id, title, detail) in [
         ("downloads", "Downloads", "Windows will save new downloads to the new drive after a move."),
         ("videos", "Videos", "Windows will use the new drive for videos after a move."),
+        ("documents", "Documents", "Windows will use the new drive for documents after a move."),
+        ("pictures", "Pictures", "Windows will use the new drive for pictures after a move."),
+        ("desktop", "Desktop", "Windows will use the new drive for the desktop after a move."),
     ] {
         if let Some(path) = known_folder(id) {
             // Deleting empties the folder; Windows still needs the folder itself.

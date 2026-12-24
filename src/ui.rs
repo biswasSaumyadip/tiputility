@@ -31,17 +31,21 @@ pub enum Page {
     Explore,
     Apps,
     Startup,
+    Recover,
+    Watch,
     History,
     Settings,
 }
 
-const PAGES: [(Page, &str); 8] = [
+const PAGES: [(Page, &str); 10] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
     (Page::Explore, "Space explorer"),
     (Page::Apps, "Installed apps"),
     (Page::Startup, "Startup"),
+    (Page::Recover, "Recover"),
+    (Page::Watch, "Watch"),
     (Page::History, "History"),
     (Page::Settings, "Settings"),
 ];
@@ -104,6 +108,18 @@ pub struct App {
     startup_pending: Option<(StartupItem, bool)>,
 
     settings: Settings,
+    recover: Vec<Suggestion>,
+    recover_scan: Arc<Mutex<crate::recover::RecoverState>>,
+    recover_gen: u64,
+    recover_kind: crate::recover::FileKind,
+    watch_growth: Vec<crate::watch::Growth>,
+    watch_leftovers: Vec<Suggestion>,
+    watch_loaded: bool,
+    interrupted: Vec<crate::repair::Interrupted>,
+    repair_pending: Option<(crate::repair::Interrupted, bool)>,
+    exclude_text: String,
+    low_warned: bool,
+    last_space_check: std::time::Instant,
 }
 
 impl App {
@@ -148,8 +164,21 @@ impl App {
             startup_loaded: false,
             startup_pending: None,
             settings: schedule::load(),
+            recover: Vec::new(),
+            recover_scan: Default::default(),
+            recover_gen: 0,
+            recover_kind: crate::recover::FileKind::Video,
+            watch_growth: Vec::new(),
+            watch_leftovers: Vec::new(),
+            watch_loaded: false,
+            interrupted: crate::repair::list(),
+            repair_pending: None,
+            exclude_text: String::new(),
+            low_warned: false,
+            last_space_check: std::time::Instant::now(),
         };
         let mut app = app;
+        app.exclude_text = app.settings.excludes.join("\n");
         app.start_scan();
         app
     }
@@ -181,6 +210,23 @@ impl App {
         thread::spawn(move || dupes::run_scan(state, drive, extra, generation));
     }
 
+    fn start_recover(&mut self) {
+        self.recover_gen += 1;
+        let generation = self.recover_gen;
+        let drive = self.source;
+        let days = self.settings.installer_days;
+        let kind = self.recover_kind;
+        let excludes = self.settings.excludes.clone();
+        *lock(&self.recover_scan) = crate::recover::RecoverState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.recover_scan.clone();
+        thread::spawn(move || crate::recover::run_scan(state, drive, days, kind, excludes, generation));
+    }
+
     fn start_index(&mut self) {
         self.index_gen += 1;
         let generation = self.index_gen;
@@ -199,6 +245,9 @@ impl App {
         self.items.clear();
         self.dupe_groups.clear();
         *lock(&self.dupes) = DupeState::default();
+        self.recover.clear();
+        self.recover_gen += 1;
+        *lock(&self.recover_scan) = crate::recover::RecoverState::default();
         self.dir = drive_root(letter);
         self.rows.clear();
         self.rows_for = None;
@@ -260,7 +309,13 @@ impl App {
             let mut scan = lock(&self.scan);
             if scan.generation == self.scan_gen {
                 if let Some(found) = scan.result.take() {
-                    self.items = found;
+                    let previous = crate::watch::load_snapshot();
+                    self.watch_growth = crate::watch::growth(&found, &previous);
+                    crate::watch::save_snapshot(&found);
+                    self.items = found
+                        .into_iter()
+                        .filter(|i| !crate::watch::excluded(&i.path, &self.settings.excludes))
+                        .collect();
                 }
             }
         }
@@ -269,6 +324,14 @@ impl App {
             if dupes.generation == self.dupe_gen {
                 if let Some(found) = dupes.groups.take() {
                     self.dupe_groups = found;
+                }
+            }
+        }
+        {
+            let mut recover = lock(&self.recover_scan);
+            if recover.generation == self.recover_gen {
+                if let Some(found) = recover.result.take() {
+                    self.recover = found;
                 }
             }
         }
@@ -282,13 +345,30 @@ impl App {
             self.drives = list_drives();
             self.start_scan();
             self.startup_loaded = false;
+            self.interrupted = crate::repair::list();
+            self.watch_loaded = false;
+        }
+        if self.settings.tray_warn && self.last_space_check.elapsed() > Duration::from_secs(30) {
+            self.last_space_check = std::time::Instant::now();
+            self.drives = list_drives();
+            if let Some(d) = self.drives.iter().find(|d| d.free < LOW_SPACE) {
+                if !self.low_warned {
+                    let text = format!("{}: has only {} free.", d.letter, human(d.free));
+                    crate::tray::balloon(&text);
+                    self.notice = Some(text);
+                    self.low_warned = true;
+                }
+            } else {
+                self.low_warned = false;
+            }
         }
         self.job_was_running = running;
         let busy = running
             || lock(&self.scan).running
             || lock(&self.index).running
             || lock(&self.apps).running
-            || lock(&self.dupes).running;
+            || lock(&self.dupes).running
+            || lock(&self.recover_scan).running;
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -303,7 +383,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.sidebar(ctx);
-        if self.page == Page::Clean || self.page == Page::Dupes {
+        if self.page == Page::Clean || self.page == Page::Dupes || self.page == Page::Recover {
             self.selection_bar(ctx);
         }
         let bg = ctx.style().visuals.panel_fill;
@@ -316,6 +396,8 @@ impl eframe::App for App {
                 Page::Explore => self.explore(ui),
                 Page::Apps => self.apps_page(ui),
                 Page::Startup => self.startup_page(ui),
+                Page::Recover => self.recover_page(ui),
+                Page::Watch => self.watch_page(ui),
                 Page::History => self.history_page(ui),
                 Page::Settings => self.settings_page(ui),
             });
@@ -323,6 +405,7 @@ impl eframe::App for App {
         self.uninstall_dialog(ctx);
         self.undo_dialog(ctx);
         self.startup_dialog(ctx);
+        self.repair_dialog(ctx);
         self.job_dialog(ctx);
         self.notice_dialog(ctx);
     }
@@ -581,6 +664,8 @@ impl App {
     fn selection_bar(&mut self, ctx: &egui::Context) {
         let chosen: Vec<Suggestion> = if self.page == Page::Dupes {
             dupes::extras(&self.dupe_groups)
+        } else if self.page == Page::Recover {
+            self.recover.iter().filter(|i| i.selected).cloned().collect()
         } else {
             self.items.iter().filter(|i| i.selected).cloned().collect()
         };
@@ -601,6 +686,7 @@ impl App {
                         }
                         if ui.button("Clear selection").clicked() {
                             self.items.iter_mut().for_each(|i| i.selected = false);
+                            self.recover.iter_mut().for_each(|i| i.selected = false);
                             for group in &mut self.dupe_groups {
                                 for file in &mut group.files {
                                     file.selected = false;
@@ -916,6 +1002,8 @@ impl App {
                         Action::HibernateOff => "Turned off",
                         Action::StartupOff => "Disabled",
                         Action::StartupOn => "Enabled",
+                        Action::DismCleanup => "Cleaned WinSxS",
+                        Action::Compact => "Compacted",
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
@@ -1107,11 +1195,150 @@ impl App {
             ui.add_space(10.0);
             ui.label(format!("Last scheduled run: {}  {}", self.settings.last_run, self.settings.last_result));
         }
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            dirty |= ui.checkbox(&mut self.settings.tray_warn, "Warn from the tray when a drive has less than 15 GB free").changed();
+            ui.label("Old installers in Downloads older than");
+            let mut days = self.settings.installer_days as i32;
+            if ui.add(egui::DragValue::new(&mut days).range(1..=365).suffix(" days")).changed() {
+                self.settings.installer_days = days as u64;
+                dirty = true;
+            }
+            ui.label("Exclude these folders, one path per line");
+            if ui.add(TextEdit::multiline(&mut self.exclude_text).desired_rows(4).desired_width(f32::INFINITY)).changed() {
+                self.settings.excludes = self.exclude_text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                dirty = true;
+            }
+        });
         if dirty {
             if let Err(e) = schedule::save(&self.settings).and_then(|_| schedule::apply_task(&self.settings)) {
                 self.notice = Some(e);
             }
         }
+    }
+}
+
+// ---- Recover -----------------------------------------------------------------------------
+
+impl App {
+    fn recover_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.recover_scan).running;
+        let mut scan = false;
+        Self::title(ui, "Recover", "Windows leftovers, old installers, empty folders, file types, and disk compact. Nothing changes until you confirm.", |ui| {
+            scan = ui.add_enabled(!scanning, egui::Button::new("Scan")).clicked();
+        });
+        let mut kind_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Show");
+            for kind in [
+                crate::recover::FileKind::Video,
+                crate::recover::FileKind::Iso,
+                crate::recover::FileKind::Archive,
+                crate::recover::FileKind::Installer,
+            ] {
+                if ui.selectable_value(&mut self.recover_kind, kind, kind.label()).changed() {
+                    kind_changed = true;
+                }
+            }
+        });
+        if scan || (kind_changed && !self.recover.is_empty() && !scanning) {
+            self.start_recover();
+        }
+        if scanning || lock(&self.recover_scan).running {
+            let stage = lock(&self.recover_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.recover.is_empty() {
+                return;
+            }
+        } else if self.recover.is_empty() {
+            ui.label(RichText::new("Scan to look for recoverable space on this drive.").color(p.muted));
+            return;
+        }
+        let can_move = self.drives.iter().any(|d| d.letter != self.source);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, item) in self.recover.iter_mut().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    item_row(ui, item, can_move);
+                }
+            });
+        });
+    }
+}
+
+// ---- Watch -------------------------------------------------------------------------------
+
+impl App {
+    fn watch_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let mut refresh = false;
+        Self::title(ui, "Watch", "Folders that grew, leftover install folders, and interrupted moves.", |ui| {
+            refresh = ui.button("Refresh leftovers").clicked();
+        });
+        if refresh || !self.watch_loaded {
+            self.watch_leftovers = crate::watch::uninstall_leftovers();
+            self.interrupted = crate::repair::list();
+            self.watch_loaded = true;
+        }
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(strong("Grew since the last scan", 15.0));
+            if self.watch_growth.is_empty() {
+                ui.label(RichText::new("No folder grew by more than 8 MB since the last scan.").color(p.muted));
+            } else {
+                card(ui, |ui| {
+                    for g in &self.watch_growth {
+                        ui.label(format!("{}  {} → {}", g.title, human(g.before), human(g.after)));
+                        ui.label(RichText::new(g.path.display().to_string()).small().color(p.muted));
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            ui.label(strong("Possible leftovers after uninstall", 15.0));
+            if self.watch_leftovers.is_empty() {
+                ui.label(RichText::new("No leftover folders stood out.").color(p.muted));
+            } else {
+                let can_move = self.drives.iter().any(|d| d.letter != self.source);
+                card(ui, |ui| {
+                    for (i, item) in self.watch_leftovers.iter_mut().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        item_row(ui, item, can_move);
+                    }
+                });
+                if ui.button("Review selected leftovers").clicked() {
+                    let chosen: Vec<_> = self.watch_leftovers.iter().filter(|i| i.selected).cloned().collect();
+                    if !chosen.is_empty() {
+                        self.review(chosen);
+                    }
+                }
+            }
+            ui.add_space(12.0);
+            ui.label(strong("Interrupted moves", 15.0));
+            if self.interrupted.is_empty() {
+                ui.label(RichText::new("No interrupted moves.").color(p.muted));
+            } else {
+                for item in self.interrupted.clone() {
+                    card(ui, |ui| {
+                        ui.label(strong(&item.title, 14.0));
+                        ui.label(RichText::new(item.aside.display().to_string()).small().color(p.muted));
+                        ui.horizontal(|ui| {
+                            if ui.button("Put original back").clicked() {
+                                self.repair_pending = Some((item.clone(), true));
+                            }
+                            if ui.button("Finish move").clicked() {
+                                self.repair_pending = Some((item.clone(), false));
+                            }
+                        });
+                    });
+                }
+            }
+        });
     }
 }
 
@@ -1147,7 +1374,7 @@ impl App {
         let moving = of(Action::Move).count() > 0;
         let can_redirect = of(Action::Clean).any(|i| cache_variable(&i.id).is_some());
         let can_link = of(Action::Move).any(|i| i.link);
-        let permanent = of(Action::Delete).chain(of(Action::EmptyBin)).count() > 0;
+        let permanent = of(Action::Delete).chain(of(Action::EmptyBin)).chain(of(Action::DismCleanup)).count() > 0;
         let only = |a: Action| items.iter().all(|i| i.action == a);
         let (mut go, mut cancel) = (false, false);
 
@@ -1165,6 +1392,8 @@ impl App {
                     (Action::Delete, "Delete permanently", ""),
                     (Action::EmptyBin, "Empty the Recycle Bin", ""),
                     (Action::HibernateOff, "Turn off hibernation", ""),
+                    (Action::DismCleanup, "Clean WinSxS with DISM", "Needs administrator rights. Some updates may no longer uninstall."),
+                    (Action::Compact, "Compact WSL or Docker disks", "Close WSL and Docker first."),
                 ] {
                     if of(action).count() == 0 {
                         continue;
@@ -1366,6 +1595,32 @@ impl App {
         }
         if go || cancel || closed {
             self.startup_pending = None;
+        }
+    }
+
+    fn repair_dialog(&mut self, ctx: &egui::Context) {
+        let Some((item, restore)) = self.repair_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "repair", |ui| {
+            let verb = if restore { "Put the original back" } else { "Finish the move" };
+            ui.label(strong(format!("{verb}?"), 20.0));
+            ui.label(&item.title);
+            ui.label(item.aside.display().to_string());
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, verb).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            let result = if restore { crate::repair::restore(&item) } else { crate::repair::finish(&item) };
+            if let Err(e) = result {
+                self.notice = Some(e);
+            }
+            self.interrupted = crate::repair::list();
+            self.history = history::load();
+        }
+        if go || cancel || closed {
+            self.repair_pending = None;
         }
     }
 

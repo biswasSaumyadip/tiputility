@@ -14,6 +14,8 @@ pub enum Action {
     HibernateOff,
     StartupOff,
     StartupOn,
+    DismCleanup,
+    Compact,
 }
 
 impl Action {
@@ -27,6 +29,8 @@ impl Action {
             Self::HibernateOff => "Turn off",
             Self::StartupOff => "Disable",
             Self::StartupOn => "Enable",
+            Self::DismCleanup => "Clean WinSxS",
+            Self::Compact => "Compact",
         }
     }
 }

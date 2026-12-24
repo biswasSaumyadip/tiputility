@@ -51,6 +51,10 @@ pub fn windows_dir() -> PathBuf {
     env_path("WINDIR", PathBuf::from(r"C:\Windows"))
 }
 
+pub fn program_data() -> PathBuf {
+    env_path("ProgramData", PathBuf::from(r"C:\ProgramData"))
+}
+
 pub fn is_reparse(meta: &Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
@@ -125,6 +129,21 @@ fn static_cache_roots() -> Vec<PathBuf> {
         local.join("cursor-compile-cache"),
         local.join(r"Microsoft\Windows\INetCache"),
         local.join(r"Microsoft\Windows\Explorer"),
+        local.join(r"Microsoft\Windows\WER"),
+        program_data().join(r"Microsoft\Windows\WER"),
+    ]
+}
+
+fn windows_leftover_roots() -> Vec<PathBuf> {
+    let win = windows_dir();
+    vec![
+        win.join("Temp"),
+        win.join(r"SoftwareDistribution\Download"),
+        win.join(r"SoftwareDistribution\DeliveryOptimization"),
+        win.join(r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"),
+        win.join("Minidump"),
+        win.join(r"Logs\CBS"),
+        win.join("MEMORY.DMP"),
     ]
 }
 
@@ -193,8 +212,7 @@ pub fn can_clean(path: &Path) -> bool {
     let p = lower(&path);
     let win = lower(&windows_dir());
     if is_under(&p, &win) {
-        return is_under(&p, &format!(r"{win}\temp"))
-            || is_under(&p, &format!(r"{win}\softwaredistribution\download"));
+        return windows_leftover_roots().iter().any(|root| is_under(&p, &lower(root)) || p == lower(root));
     }
     if static_cache_roots().iter().any(|root| is_under(&p, &lower(root))) {
         return true;
@@ -448,6 +466,19 @@ pub(crate) fn empty_recycle_bin(letter: char) -> Result<(), String> {
     }
 }
 
+pub fn dism_cleanup() -> Result<(), String> {
+    let out = Command::new("dism")
+        .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err("WinSxS cleanup needs administrator rights and can take a long time.".into())
+    }
+}
+
 pub fn hibernate_off() -> Result<(), String> {
     let out = Command::new("powercfg")
         .args(["/hibernate", "off"])
@@ -529,5 +560,9 @@ mod tests {
         assert!(can_clean(&local_appdata().join(r"Google\Chrome\User Data\Default\Cache")));
         assert!(!can_clean(&local_appdata().join(r"Google\Chrome\User Data\Default\Login Data")));
         assert!(can_clean(Path::new(r"C:/Windows/Temp")));
+        assert!(can_clean(&windows_dir().join("Minidump")));
+        assert!(can_clean(&windows_dir().join(r"Logs\CBS")));
+        assert!(!can_clean(&windows_dir().join("System32")));
+        assert!(!can_clean(&windows_dir().join("WinSxS")));
     }
 }

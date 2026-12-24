@@ -18,8 +18,10 @@ Double-click `run.bat`, or:
 - **Space explorer** — every folder on the selected drive, largest first.
 - **Installed apps** — sort by size and open each app's own uninstaller.
 - **Startup** — disable or enable items that launch with Windows. History can undo a disable.
+- **Recover** — Windows leftovers, old installers, empty folders, file types, WinSxS cleanup, and WSL/Docker compact.
+- **Watch** — folders that grew, leftover install folders, and interrupted moves.
 - **History** — undo moves, cache redirects, and startup disables.
-- **Settings** — dry run, and scheduled cache cleanup that never deletes or moves.
+- **Settings** — dry run, scheduled cache cleanup, tray warnings, installer age, and excluded folders.
 
 ## Defaults
 

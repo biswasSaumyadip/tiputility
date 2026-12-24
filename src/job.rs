@@ -146,7 +146,7 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         Action::Clean => can_clean(&item.path) && explorer_prefix_ok(item),
         Action::Move | Action::Recycle => can_modify(&item.path),
         Action::Delete => (can_modify(&item.path) || can_clean(&item.path)) && explorer_prefix_ok(item),
-        Action::EmptyBin | Action::HibernateOff => !scheduled,
+        Action::EmptyBin | Action::HibernateOff | Action::DismCleanup | Action::Compact => !scheduled,
         Action::StartupOff | Action::StartupOn => false,
     };
     if !allowed {
@@ -165,6 +165,23 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         Action::HibernateOff => {
             hibernate_off()?;
             freed(rep, item, Removed { bytes: item.size, failed: 0 });
+            record(rep, entry(item, item.size));
+        }
+        Action::DismCleanup => {
+            if item.id != "winsxs" {
+                return Err("DISM cleanup is only available for WinSxS.".into());
+            }
+            crate::winutil::dism_cleanup()?;
+            freed(rep, item, Removed { bytes: item.size, failed: 0 });
+            record(rep, entry(item, item.size));
+        }
+        Action::Compact => {
+            let note = match item.id.as_str() {
+                "wsl_compact" => crate::compact::compact_wsl()?,
+                "docker_compact" => crate::compact::compact_docker()?,
+                _ => return Err("That compact action is not available.".into()),
+            };
+            rep.log(Level::Ok, note);
             record(rep, entry(item, item.size));
         }
         Action::Clean => {
@@ -469,7 +486,7 @@ mod tests {
         let rep = begin(&Default::default(), 0);
         let opts = Options { dest: None, link: false, redirect_caches: false, dry_run: true };
         let ids = vec!["test".into()];
-        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle] {
+        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle, Action::DismCleanup, Action::Compact] {
             let mut s = item(crate::winutil::local_appdata().join("Temp"), action);
             s.options = vec![action];
             let r = apply(&rep, &s, &opts, true, &ids);

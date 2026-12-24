@@ -170,6 +170,9 @@ fn folder_id(which: &str) -> Option<GUID> {
     Some(match which {
         "downloads" => GUID::from_u128(0x374DE290_123F_4565_9164_39C4925E467B),
         "videos" => GUID::from_u128(0x18989B1D_99B5_455B_841C_AB7C74E4DDFC),
+        "documents" => GUID::from_u128(0xFDD39AD0_238F_46AF_ADB4_6C85480369C7),
+        "pictures" => GUID::from_u128(0x33E28130_4E1E_4676_835A_98395C3BC3BB),
+        "desktop" => GUID::from_u128(0xB4BFCC3A_DB2C_424C_B029_7FE99A87C641),
         _ => return None,
     })
 }
@@ -196,6 +199,24 @@ fn set_known_folder(which: &str, path: &Path) -> Result<(), String> {
     } else {
         Err(format!("Windows would not redirect the {which} folder (0x{hr:08X})."))
     }
+}
+
+fn write_scoop_config(root: &Path, changes: &mut Vec<Change>) -> Result<(), String> {
+    let path = user_profile().join(r".config\scoop\config.json");
+    let mut value: serde_json::Value = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})),
+        Err(_) => serde_json::json!({}),
+    };
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    value["root_path"] = serde_json::Value::String(root.to_string_lossy().into_owned());
+    value["cache_path"] = serde_json::Value::String(root.join("cache").to_string_lossy().into_owned());
+    let new = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_file(path, new, changes)
 }
 
 fn write_file(path: PathBuf, new: String, changes: &mut Vec<Change>) -> Result<(), String> {
@@ -240,7 +261,7 @@ pub fn can_redirect(id: &str) -> bool {
     id.starts_with("jb:")
         || matches!(
             id,
-            "downloads" | "videos" | "scoop" | "gradle_home" | "gradle_c" | "nuget_packages" | "m2"
+            "downloads" | "videos" | "documents" | "pictures" | "desktop" | "scoop" | "gradle_home" | "gradle_c" | "nuget_packages" | "m2"
                 | "cargo" | "rustup" | "conda" | "ollama" | "android_sdk" | "android_home"
                 | "vscode_ext" | "ruby" | "msys64" | "mingw"
         )
@@ -284,7 +305,7 @@ fn redirect_inner(
 ) -> Result<(), String> {
     rewrite_env(&item.path, new, link, changes, warnings)?;
     match item.id.as_str() {
-        which @ ("downloads" | "videos") => {
+        which @ ("downloads" | "videos" | "documents" | "pictures" | "desktop") => {
             set_known_folder(which, new)?;
             changes.push(Change::KnownFolder {
                 which: which.into(),
@@ -292,7 +313,10 @@ fn redirect_inner(
                 new: new.into(),
             });
         }
-        "scoop" => set_env("SCOOP", new, changes)?,
+        "scoop" => {
+            set_env("SCOOP", new, changes)?;
+            write_scoop_config(new, changes)?;
+        }
         "gradle_home" => set_env("GRADLE_USER_HOME", new, changes)?,
         "nuget_packages" => set_env("NUGET_PACKAGES", new, changes)?,
         "cargo" => set_env("CARGO_HOME", new, changes)?,

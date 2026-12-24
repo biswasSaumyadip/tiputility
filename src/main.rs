@@ -8,19 +8,25 @@ mod explorer;
 mod history;
 mod job;
 mod model;
+mod compact;
+mod recover;
 mod relocate;
+mod repair;
 mod retarget;
 mod scan;
 mod schedule;
 mod startup;
 mod theme;
+mod tray;
 mod ui;
+mod watch;
 mod winutil;
 
 use eframe::egui::ViewportBuilder;
 
 fn main() -> eframe::Result<()> {
     brand::migrate_legacy_data();
+    tray::start();
     // `diskwise --page "Installed apps"` opens a page directly.
     // `diskwise --scheduled-clean` clears only the caches chosen in Settings.
     let args: Vec<String> = std::env::args().collect();

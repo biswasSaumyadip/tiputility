@@ -28,6 +28,20 @@ pub struct Settings {
     pub cache_ids: Vec<String>,
     pub last_run: String,
     pub last_result: String,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub tray_warn: bool,
+    #[serde(default = "default_installer_days")]
+    pub installer_days: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_installer_days() -> u64 {
+    30
 }
 
 impl Default for Settings {
@@ -41,6 +55,9 @@ impl Default for Settings {
             cache_ids: default_ids(),
             last_run: String::new(),
             last_result: String::new(),
+            excludes: Vec::new(),
+            tray_warn: true,
+            installer_days: 30,
         }
     }
 }
