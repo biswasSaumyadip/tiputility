@@ -25,6 +25,7 @@ mod smart;
 mod search;
 mod services;
 mod startup;
+mod telemetry;
 mod theme;
 mod tray;
 mod ui;

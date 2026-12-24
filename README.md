@@ -23,10 +23,11 @@ Double-click `run.bat`, or:
 - **Browser privacy** — cookies, history, and sessions. Passwords and bookmarks stay.
 - **Traces** — recent files, jump lists, clipboard, and activity history.
 - **Permissions** — each app shows camera, microphone, location, and notifications together. Click an icon to cycle Enable, Ask, or Disable after you confirm. Blue is on, yellow asks first, grey is off. Notifications are Enable or Disable. History can undo a change.
+- **Telemetry** — advertising ID, diagnostic data, tailored experiences, and inking and typing. Change a switch after you confirm. Diagnostic data needs administrator rights, and a Windows policy can lock it. History can undo a change.
 - **Startup** — logon items, scheduled tasks, and Explorer add-ons. Disable or enable after you confirm. History can undo a disable. Winlogon stays locked.
 - **Services** — disable optional services. Windows services stay protected. History can undo a disable.
 - **Power and appearance** — power plans, UI effects, animations, and transparency.
-- **History** — undo moves, cache redirects, startup disables, service disables, and permission changes.
+- **History** — undo moves, cache redirects, startup disables, service disables, permission changes, and privacy switch changes.
 - **Settings** — dry run, scheduled cache cleanup, tray warnings, installer age, and excluded folders.
 
 The sidebar groups these as Storage, Privacy, Performance, and System.

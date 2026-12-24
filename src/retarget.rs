@@ -36,6 +36,8 @@ pub enum Change {
     UninstallKey { backup: String },
     /// JSON backup of one app permission DiskWise changed.
     Permission { backup: String },
+    /// JSON backup of one advertising ID or diagnostic privacy switch.
+    Telemetry { backup: String },
 }
 
 // ---- Environment -------------------------------------------------------------------------
@@ -441,6 +443,7 @@ fn revert_one(change: &Change) -> Result<(), String> {
         Change::Service { name, start } => crate::services::restore_start(name, *start),
         Change::UninstallKey { backup } => crate::apps::restore_listing(backup),
         Change::Permission { backup } => crate::permissions::restore_backup(backup),
+        Change::Telemetry { backup } => crate::telemetry::restore_backup(backup),
         Change::File { path, old, new } => {
             if fs::read_to_string(path).ok().as_deref() != Some(new) {
                 return Err(format!("{} was edited since, so it was left alone.", path.display()));

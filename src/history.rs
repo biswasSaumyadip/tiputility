@@ -38,6 +38,8 @@ impl Entry {
                 || self.action == Action::PermissionAllow
                 || self.action == Action::PermissionDeny
                 || self.action == Action::PermissionAsk
+                || self.action == Action::PrivacyOn
+                || self.action == Action::PrivacyOff
                 || !self.changes.is_empty())
     }
 }

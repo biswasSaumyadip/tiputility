@@ -26,6 +26,8 @@ pub enum Action {
     PermissionAllow,
     PermissionDeny,
     PermissionAsk,
+    PrivacyOn,
+    PrivacyOff,
 }
 
 impl Action {
@@ -50,6 +52,8 @@ impl Action {
             Self::PermissionAllow => "Allow",
             Self::PermissionDeny => "Deny",
             Self::PermissionAsk => "Ask",
+            Self::PrivacyOn => "Turn on",
+            Self::PrivacyOff => "Turn off",
         }
     }
 }

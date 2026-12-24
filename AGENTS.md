@@ -17,6 +17,7 @@ Read the current sources before editing. Do not invent APIs, paths, or Windows b
 - Closing a locking app needs a confirm dialog. Never close critical Windows processes, Explorer, or DiskWise itself.
 - Broken uninstall listings may be removed only after Review, and only with a backup History can restore. Do not add a general registry cleaner.
 - App permission changes are Enable/Ask/Disable with a backup. Notifications stay Enable/Disable. Touch only ConsentStore camera, microphone, and location keys, plus notification settings. Do not add a general registry cleaner.
+- Telemetry changes are advertising ID, diagnostic data, tailored experiences, and inking/typing, with a backup. Touch only those known privacy values. Diagnostic data needs administrator rights. A Windows policy locks diagnostic data. Do not add a general registry cleaner.
 
 ## Build
 

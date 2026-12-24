@@ -26,6 +26,7 @@ use crate::retarget::cache_variable;
 use crate::scan::{file_item, folder_item, run_scan};
 use crate::schedule::{self, Settings};
 use crate::startup::{self, StartupItem};
+use crate::telemetry::{self, TelemetryItem, TelemetryState};
 use crate::theme::{self, bar, card, cell, palette, strong};
 use crate::winutil::{can_modify, drive_root, is_admin, list_drives, shell_open};
 
@@ -45,13 +46,14 @@ pub enum Page {
     PrivacyBrowser,
     PrivacyTraces,
     PrivacyPermissions,
+    PrivacyTelemetry,
     Services,
     Power,
     History,
     Settings,
 }
 
-const PAGES: [(Page, &str); 16] = [
+const PAGES: [(Page, &str); 17] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
@@ -64,6 +66,7 @@ const PAGES: [(Page, &str); 16] = [
     (Page::PrivacyBrowser, "Browser privacy"),
     (Page::PrivacyTraces, "Traces"),
     (Page::PrivacyPermissions, "Permissions"),
+    (Page::PrivacyTelemetry, "Telemetry"),
     (Page::Services, "Services"),
     (Page::Power, "Power and appearance"),
     (Page::History, "History"),
@@ -95,6 +98,7 @@ const NAV: [NavGroup; 6] = [
             (Page::PrivacyBrowser, "Browser"),
             (Page::PrivacyTraces, "Traces"),
             (Page::PrivacyPermissions, "Permissions"),
+            (Page::PrivacyTelemetry, "Telemetry"),
         ],
     },
     NavGroup {
@@ -134,6 +138,7 @@ impl Page {
             Self::PrivacyBrowser => '\u{E774}',
             Self::PrivacyTraces => '\u{E81C}',
             Self::PrivacyPermissions => '\u{E8D7}',
+            Self::PrivacyTelemetry => '\u{E9D9}',
             Self::Services => '\u{E90F}',
             Self::Power => '\u{E945}',
             Self::History => '\u{E81C}',
@@ -287,6 +292,11 @@ pub struct App {
     permission_loaded: bool,
     permission_pending: Option<(PermissionItem, permissions::Access)>,
     permission_search: String,
+    telemetry: Vec<TelemetryItem>,
+    telemetry_scan: Arc<Mutex<TelemetryState>>,
+    telemetry_gen: u64,
+    telemetry_loaded: bool,
+    telemetry_pending: Option<(TelemetryItem, bool)>,
 }
 
 impl App {
@@ -396,6 +406,11 @@ impl App {
             permission_loaded: false,
             permission_pending: None,
             permission_search: String::new(),
+            telemetry: Vec::new(),
+            telemetry_scan: Default::default(),
+            telemetry_gen: 0,
+            telemetry_loaded: false,
+            telemetry_pending: None,
         };
         let mut app = app;
         app.exclude_text = app.settings.excludes.join("\n");
@@ -498,6 +513,19 @@ impl App {
         };
         let state = self.permission_scan.clone();
         thread::spawn(move || permissions::run_list(state, generation));
+    }
+
+    fn start_telemetry(&mut self) {
+        self.telemetry_gen += 1;
+        let generation = self.telemetry_gen;
+        *lock(&self.telemetry_scan) = TelemetryState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.telemetry_scan.clone();
+        thread::spawn(move || telemetry::run_list(state, generation));
     }
 
     fn start_services(&mut self) {
@@ -789,6 +817,15 @@ impl App {
             }
         }
         {
+            let mut telemetry = lock(&self.telemetry_scan);
+            if telemetry.generation == self.telemetry_gen {
+                if let Some(found) = telemetry.result.take() {
+                    self.telemetry = found;
+                    self.telemetry_loaded = true;
+                }
+            }
+        }
+        {
             let mut leftovers = lock(&self.app_leftover_scan);
             if leftovers.generation == self.app_leftover_gen {
                 if let Some(found) = leftovers.result.take() {
@@ -844,6 +881,7 @@ impl App {
             self.privacy_for = None;
             self.service_loaded = false;
             self.permission_loaded = false;
+            self.telemetry_loaded = false;
             self.power_plans.clear();
             self.lock_holders.clear();
             if let Some(app) = self.last_uninstalled.clone() {
@@ -877,6 +915,7 @@ impl App {
             || lock(&self.privacy_scan).running
             || lock(&self.service_scan).running
             || lock(&self.permission_scan).running
+            || lock(&self.telemetry_scan).running
             || lock(&self.lock_scan).running
             || lock(&self.app_leftover_scan).running
             || !self.icon_pending.is_empty();
@@ -916,6 +955,7 @@ impl eframe::App for App {
                 Page::PrivacyBrowser => self.privacy_page(ui, false),
                 Page::PrivacyTraces => self.privacy_page(ui, true),
                 Page::PrivacyPermissions => self.permissions_page(ui),
+                Page::PrivacyTelemetry => self.telemetry_page(ui),
                 Page::Services => self.services_page(ui),
                 Page::Power => self.power_page(ui),
                 Page::History => self.history_page(ui),
@@ -928,6 +968,7 @@ impl eframe::App for App {
         self.startup_dialog(ctx);
         self.service_dialog(ctx);
         self.permission_dialog(ctx);
+        self.telemetry_dialog(ctx);
         self.repair_dialog(ctx);
         self.lock_dialog(ctx);
         self.job_dialog(ctx);
@@ -1958,7 +1999,7 @@ impl App {
 impl App {
     fn history_page(&mut self, ui: &mut Ui) {
         let p = palette(ui);
-        Self::title(ui, "History", "Moves, redirected caches, startup, services, and permissions can be undone here. Recycled items can be restored from the Recycle Bin.", |_| {});
+        Self::title(ui, "History", "Moves, redirected caches, startup, services, permissions, and privacy switches can be undone here. Recycled items can be restored from the Recycle Bin.", |_| {});
         let entries = match &self.history {
             Ok(e) if e.is_empty() => {
                 ui.label(RichText::new("Nothing yet.").color(p.muted));
@@ -2000,6 +2041,8 @@ impl App {
                         Action::PermissionAllow => "Enabled",
                         Action::PermissionDeny => "Disabled",
                         Action::PermissionAsk => "Ask first",
+                        Action::PrivacyOn => "Turned on",
+                        Action::PrivacyOff => "Turned off",
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
@@ -2303,6 +2346,75 @@ impl App {
         });
         if let Some(choice) = pending {
             self.permission_pending = Some(choice);
+        }
+    }
+
+    fn telemetry_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.telemetry_scan).running;
+        let mut refresh = false;
+        Self::title(
+            ui,
+            "Telemetry",
+            "Advertising ID, diagnostic data, and related privacy switches. Nothing changes until you confirm.",
+            |ui| {
+                refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
+            },
+        );
+        if !scanning && (refresh || !self.telemetry_loaded) {
+            self.start_telemetry();
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Advertising settings").clicked() {
+                let _ = shell_open("open", "ms-settings:privacy-general", "");
+            }
+            if ui.button("Diagnostic settings").clicked() {
+                let _ = shell_open("open", "ms-settings:privacy-feedback", "");
+            }
+        });
+        ui.add_space(8.0);
+        let scanning = scanning || lock(&self.telemetry_scan).running;
+        if scanning {
+            let stage = lock(&self.telemetry_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.telemetry.is_empty() {
+                return;
+            }
+        }
+        let mut pending = None;
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, item) in self.telemetry.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::hover());
+                let (text, action) = rect.split_left_right_at_x(rect.right() - 120.0);
+                two_lines(ui, text, &format!("{}  · {}", item.name, item.value), &item.detail);
+                cell(ui, action, Layout::right_to_left(Align::Center), |ui| {
+                    ui.push_id(&item.id, |ui| {
+                        if item.locked {
+                            ui.label(RichText::new("Locked").color(p.muted)).on_hover_text(&item.lock_reason);
+                        } else {
+                            let label = match item.kind {
+                                telemetry::Kind::Diagnostic => {
+                                    if item.on { "Use required" } else { "Use optional" }
+                                }
+                                _ => {
+                                    if item.on { "Turn off" } else { "Turn on" }
+                                }
+                            };
+                            if ui.button(label).clicked() {
+                                pending = Some((item.clone(), !item.on));
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(choice) = pending {
+            self.telemetry_pending = Some(choice);
         }
     }
 
@@ -2886,6 +2998,8 @@ impl App {
                 ui.label("This puts the uninstall listing back in Windows.");
             } else if matches!(e.action, Action::PermissionAllow | Action::PermissionDeny | Action::PermissionAsk) {
                 ui.label("This puts the previous camera, microphone, location, or notification setting back.");
+            } else if matches!(e.action, Action::PrivacyOn | Action::PrivacyOff) {
+                ui.label("This puts the previous advertising ID or diagnostic privacy switch back.");
             } else {
                 ui.label("New cache files will go to their original location again. Cleared files are not restored.");
             }
@@ -3155,6 +3269,40 @@ impl App {
         }
         if go || cancel || closed {
             self.permission_pending = None;
+        }
+    }
+
+    fn telemetry_dialog(&mut self, ctx: &egui::Context) {
+        let Some((item, on)) = self.telemetry_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "telemetry", |ui| {
+            let verb = match item.kind {
+                telemetry::Kind::Diagnostic => {
+                    if on { "Send optional diagnostic data" } else { "Send required diagnostic data only" }
+                }
+                _ => {
+                    if on { "Turn on" } else { "Turn off" }
+                }
+            };
+            ui.label(strong(format!("{verb} {}?", item.name), 20.0));
+            ui.label(&item.detail);
+            ui.label("History can undo this change.");
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, "Confirm").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            if let Err(e) = telemetry::set_on(&item, on, self.settings.dry_run) {
+                self.notice = Some(e);
+            } else if self.settings.dry_run {
+                self.notice = Some("Dry run: the privacy switch was not changed.".into());
+            }
+            self.telemetry_loaded = false;
+            self.history = history::load();
+        }
+        if go || cancel || closed {
+            self.telemetry_pending = None;
         }
     }
 
