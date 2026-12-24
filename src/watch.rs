@@ -50,6 +50,51 @@ pub struct Growth {
     pub after: u64,
 }
 
+fn drive_snap_file(letter: char) -> PathBuf {
+    crate::brand::data_dir().join(format!("drive-{}.json", letter.to_ascii_uppercase()))
+}
+
+pub fn load_drive_snapshot(letter: char) -> Snapshot {
+    fs::read_to_string(drive_snap_file(letter)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_drive_snapshot(letter: char, sizes: &crate::explorer::Sizes) {
+    let mut stored = HashMap::new();
+    for (path, size) in sizes {
+        if *size >= 8 * 1024 * 1024 {
+            stored.insert(path.to_string_lossy().to_lowercase(), *size);
+        }
+    }
+    let _ = fs::create_dir_all(crate::brand::data_dir());
+    let _ = fs::write(drive_snap_file(letter), serde_json::to_vec_pretty(&Snapshot { sizes: stored }).unwrap_or_default());
+}
+
+pub fn drive_growth(sizes: &crate::explorer::Sizes, previous: &Snapshot) -> Vec<Growth> {
+    let mut out = Vec::new();
+    if previous.sizes.is_empty() {
+        return out;
+    }
+    for (path, size) in sizes {
+        if *size < 8 * 1024 * 1024 {
+            continue;
+        }
+        let key = path.to_string_lossy().to_lowercase();
+        if let Some(&before) = previous.sizes.get(&key) {
+            if *size > before + 8 * 1024 * 1024 {
+                out.push(Growth {
+                    title: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    path: path.clone(),
+                    before,
+                    after: *size,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|g| std::cmp::Reverse(g.after.saturating_sub(g.before)));
+    out.truncate(40);
+    out
+}
+
 pub fn growth(items: &[Suggestion], previous: &Snapshot) -> Vec<Growth> {
     let mut out = Vec::new();
     for item in items {
@@ -156,5 +201,17 @@ mod tests {
         assert!(excluded(Path::new(r"C:\Users\me\Videos"), &excludes));
         assert!(excluded(Path::new(r"C:\Users\me\Videos\clip.mp4"), &excludes));
         assert!(!excluded(Path::new(r"C:\Users\me\Video"), &excludes));
+    }
+
+    #[test]
+    fn drive_growth_reports_folders_that_grew() {
+        let mut sizes = crate::explorer::Sizes::new();
+        sizes.insert(PathBuf::from(r"C:\Users\me\Videos"), 40 * 1024 * 1024);
+        let mut previous = Snapshot::default();
+        previous.sizes.insert(r"c:\users\me\videos".into(), 20 * 1024 * 1024);
+        let grew = drive_growth(&sizes, &previous);
+        assert_eq!(grew.len(), 1);
+        assert_eq!(grew[0].before, 20 * 1024 * 1024);
+        assert_eq!(grew[0].after, 40 * 1024 * 1024);
     }
 }

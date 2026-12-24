@@ -200,6 +200,8 @@ pub struct App {
     recover_gen: u64,
     recover_kind: crate::recover::FileKind,
     watch_growth: Vec<crate::watch::Growth>,
+    drive_growth: Vec<crate::watch::Growth>,
+    drive_snap_gen: u64,
     watch_leftovers: Vec<Suggestion>,
     leftover_scan: Arc<Mutex<crate::watch::LeftoverState>>,
     leftover_gen: u64,
@@ -289,6 +291,8 @@ impl App {
             recover_gen: 0,
             recover_kind: crate::recover::FileKind::Video,
             watch_growth: Vec::new(),
+            drive_growth: Vec::new(),
+            drive_snap_gen: 0,
             watch_leftovers: Vec::new(),
             leftover_scan: Default::default(),
             leftover_gen: 0,
@@ -605,6 +609,18 @@ impl App {
                 }
                 if let Some(found) = leftovers.interrupted.take() {
                     self.interrupted = found;
+                }
+            }
+        }
+        {
+            let index = lock(&self.index);
+            if !index.running && index.generation == self.index_gen && self.drive_snap_gen != self.index_gen {
+                if let Some(sizes) = index.sizes.clone() {
+                    drop(index);
+                    let previous = crate::watch::load_drive_snapshot(self.source);
+                    self.drive_growth = crate::watch::drive_growth(&sizes, &previous);
+                    crate::watch::save_drive_snapshot(self.source, &sizes);
+                    self.drive_snap_gen = self.index_gen;
                 }
             }
         }
@@ -2141,6 +2157,13 @@ impl App {
         if !scanning && (refresh || !self.watch_loaded) {
             self.start_leftovers();
         }
+        let index_ready = {
+            let index = lock(&self.index);
+            index.sizes.is_some() && !index.running
+        };
+        if !index_ready && !lock(&self.index).running {
+            self.start_index();
+        }
         let scanning = scanning || lock(&self.leftover_scan).running;
         if scanning {
             let stage = lock(&self.leftover_scan).stage.clone();
@@ -2159,11 +2182,13 @@ impl App {
         }
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(strong("Grew since the last scan", 15.0));
-            if self.watch_growth.is_empty() {
+            if lock(&self.index).running {
+                ui.label(RichText::new("Measuring folders on this drive…").color(p.muted));
+            } else if self.drive_growth.is_empty() && self.watch_growth.is_empty() {
                 ui.label(RichText::new("No folder grew by more than 8 MB since the last scan.").color(p.muted));
             } else {
                 card(ui, |ui| {
-                    for g in &self.watch_growth {
+                    for g in self.drive_growth.iter().chain(self.watch_growth.iter()) {
                         ui.label(format!("{}  {} → {}", g.title, human(g.before), human(g.after)));
                         ui.label(RichText::new(g.path.display().to_string()).small().color(p.muted));
                     }

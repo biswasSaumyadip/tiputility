@@ -18,7 +18,7 @@ Double-click `run.bat`, or:
 - **Space explorer** — every folder on the selected drive, largest first, with a treemap of the current folder. Administrator rights use a fast NTFS scan.
 - **Installed apps** — sort by size, see each app's own icon, and open its uninstaller. After uninstall, leftover folders are listed for review. Recycle Bin is the default. Protected folders are shown and left alone. Broken uninstall listings and orphaned install folders are listed separately. Removing a broken listing keeps a backup.
 - **Recover** — Windows leftovers, old installers, empty folders, file types, WinSxS cleanup, and WSL/Docker compact.
-- **Watch** — folders that grew, leftover install folders, and interrupted moves.
+- **Watch** — folders that grew since the last drive scan, leftover install folders, and interrupted moves.
 - **Locks** — see which app has a file open. Close that app only after you confirm.
 - **Browser privacy** — cookies, history, and sessions. Passwords and bookmarks stay.
 - **Traces** — recent files, jump lists, clipboard, and activity history.
