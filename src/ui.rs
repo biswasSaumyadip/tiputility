@@ -104,6 +104,8 @@ pub struct App {
     dupe_extra: String,
 
     startup: Vec<StartupItem>,
+    startup_scan: Arc<Mutex<startup::StartupState>>,
+    startup_gen: u64,
     startup_loaded: bool,
     startup_pending: Option<(StartupItem, bool)>,
 
@@ -163,6 +165,8 @@ impl App {
             dupe_groups: Vec::new(),
             dupe_extra: String::new(),
             startup: Vec::new(),
+            startup_scan: Default::default(),
+            startup_gen: 0,
             startup_loaded: false,
             startup_pending: None,
             settings: schedule::load(),
@@ -243,6 +247,19 @@ impl App {
         };
         let state = self.leftover_scan.clone();
         thread::spawn(move || crate::watch::run_leftovers(state, generation));
+    }
+
+    fn start_startup(&mut self) {
+        self.startup_gen += 1;
+        let generation = self.startup_gen;
+        *lock(&self.startup_scan) = startup::StartupState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.startup_scan.clone();
+        thread::spawn(move || startup::run_list(state, generation));
     }
 
     fn start_index(&mut self) {
@@ -365,6 +382,15 @@ impl App {
                 }
             }
         }
+        {
+            let mut startup = lock(&self.startup_scan);
+            if startup.generation == self.startup_gen {
+                if let Some(found) = startup.result.take() {
+                    self.startup = found;
+                    self.startup_loaded = true;
+                }
+            }
+        }
         let running = lock(&self.job).running;
         if self.job_was_running && !running {
             self.drives = list_drives();
@@ -399,7 +425,8 @@ impl App {
             || lock(&self.apps).running
             || lock(&self.dupes).running
             || lock(&self.recover_scan).running
-            || lock(&self.leftover_scan).running;
+            || lock(&self.leftover_scan).running
+            || lock(&self.startup_scan).running;
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1127,19 +1154,36 @@ impl App {
 impl App {
     fn startup_page(&mut self, ui: &mut Ui) {
         let p = palette(ui);
-        if !self.startup_loaded {
-            self.startup = startup::list();
-            self.startup_loaded = true;
-        }
+        let scanning = lock(&self.startup_scan).running;
         let mut refresh = false;
         Self::title(ui, "Startup", "Disable items you do not need. Windows and Microsoft entries are marked high risk.", |ui| {
-            refresh = ui.button("Refresh").clicked();
+            refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
         });
-        if refresh {
-            self.startup = startup::list();
+        if !scanning && (refresh || !self.startup_loaded) {
+            self.start_startup();
         }
-        if self.startup.is_empty() {
-            ui.label(RichText::new("No startup items found.").color(p.muted));
+        let scanning = scanning || lock(&self.startup_scan).running;
+        if scanning {
+            let stage = lock(&self.startup_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.startup.is_empty() {
+                return;
+            }
+        } else if self.startup_loaded {
+            let n = self.startup.len();
+            let text = if n == 0 {
+                "No startup items found.".into()
+            } else if n == 1 {
+                "Found 1 startup item.".into()
+            } else {
+                format!("Found {n} startup items.")
+            };
+            ui.label(RichText::new(text).color(p.muted));
+            if n == 0 {
+                return;
+            }
+        } else if self.startup.is_empty() {
             return;
         }
         let mut pending = None;

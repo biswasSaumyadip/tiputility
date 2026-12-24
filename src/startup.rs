@@ -4,6 +4,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ};
@@ -11,9 +12,17 @@ use winreg::types::FromRegValue;
 use winreg::{RegKey, RegValue};
 
 use crate::history::{self, Entry, Status};
-use crate::model::{Action, Risk};
+use crate::model::{lock, Action, Risk};
 use crate::retarget::Change;
 use crate::winutil::{now_string, user_profile};
+
+#[derive(Default)]
+pub struct StartupState {
+    pub running: bool,
+    pub generation: u64,
+    pub stage: String,
+    pub result: Option<Vec<StartupItem>>,
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -189,11 +198,19 @@ fn list_disabled_backups() -> Vec<StartupItem> {
         .collect()
 }
 
-pub fn list() -> Vec<StartupItem> {
+fn set_stage(state: Option<&Arc<Mutex<StartupState>>>, text: &str) {
+    if let Some(state) = state {
+        lock(state).stage = text.into();
+    }
+}
+
+fn collect(state: Option<&Arc<Mutex<StartupState>>>) -> Vec<StartupItem> {
     let mut items = Vec::new();
+    set_stage(state, "Reading Run keys");
     items.extend(list_run(false, false));
     items.extend(list_run(false, true));
     items.extend(list_run(true, false));
+    set_stage(state, "Reading startup folders");
     items.extend(list_folder(
         user_profile().join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"),
         "Startup folder",
@@ -203,10 +220,23 @@ pub fn list() -> Vec<StartupItem> {
             .join(r"Microsoft\Windows\Start Menu\Programs\StartUp"),
         "Common startup folder",
     ));
+    set_stage(state, "Querying scheduled tasks");
     items.extend(list_tasks());
+    set_stage(state, "Reading disabled items");
     items.extend(list_disabled_backups());
     items.sort_by_key(|i| i.name.to_lowercase());
     items
+}
+
+pub fn run_list(state: Arc<Mutex<StartupState>>, generation: u64) {
+    let items = collect(Some(&state));
+    let mut s = lock(&state);
+    if s.generation != generation {
+        return;
+    }
+    s.running = false;
+    s.stage.clear();
+    s.result = Some(items);
 }
 
 fn backup_path(id: &str) -> PathBuf {
