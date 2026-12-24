@@ -23,6 +23,9 @@ pub enum Action {
     ServiceOn,
     /// Remove one broken Uninstall listing after a backup.
     RemoveListing,
+    PermissionAllow,
+    PermissionDeny,
+    PermissionAsk,
 }
 
 impl Action {
@@ -44,6 +47,9 @@ impl Action {
             Self::ServiceOff => "Disable",
             Self::ServiceOn => "Enable",
             Self::RemoveListing => "Remove listing",
+            Self::PermissionAllow => "Allow",
+            Self::PermissionDeny => "Deny",
+            Self::PermissionAsk => "Ask",
         }
     }
 }

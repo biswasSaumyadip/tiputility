@@ -13,6 +13,7 @@ mod model;
 mod compact;
 mod ntfs;
 mod perf;
+mod permissions;
 mod privacy;
 mod recover;
 mod relocate;

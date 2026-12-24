@@ -16,6 +16,7 @@ Read the current sources before editing. Do not invent APIs, paths, or Windows b
 - Privacy cleanup must never list passwords or bookmarks. Activity history may touch only ActivitiesCache.db files.
 - Closing a locking app needs a confirm dialog. Never close critical Windows processes, Explorer, or DiskWise itself.
 - Broken uninstall listings may be removed only after Review, and only with a backup History can restore. Do not add a general registry cleaner.
+- App permission changes are Enable/Ask/Disable with a backup. Notifications stay Enable/Disable. Touch only ConsentStore camera, microphone, and location keys, plus notification settings. Do not add a general registry cleaner.
 
 ## Build
 

@@ -35,6 +35,9 @@ impl Entry {
                 || self.action == Action::StartupOff
                 || self.action == Action::ServiceOff
                 || self.action == Action::RemoveListing
+                || self.action == Action::PermissionAllow
+                || self.action == Action::PermissionDeny
+                || self.action == Action::PermissionAsk
                 || !self.changes.is_empty())
     }
 }

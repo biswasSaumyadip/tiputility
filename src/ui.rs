@@ -14,6 +14,7 @@ use crate::apps::{self, AppLeftoverState, AppsState, InstalledApp};
 use crate::browser;
 use crate::dupes::{self, DupeGroup, DupeState};
 use crate::perf::{self, PowerPlan};
+use crate::permissions::{self, PermissionItem, PermissionState};
 use crate::privacy::{self, PrivacyState};
 use crate::services::{self, ServiceItem, ServiceState};
 use crate::explorer::{self, IndexState};
@@ -43,13 +44,14 @@ pub enum Page {
     Locks,
     PrivacyBrowser,
     PrivacyTraces,
+    PrivacyPermissions,
     Services,
     Power,
     History,
     Settings,
 }
 
-const PAGES: [(Page, &str); 15] = [
+const PAGES: [(Page, &str); 16] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
@@ -61,6 +63,7 @@ const PAGES: [(Page, &str); 15] = [
     (Page::Locks, "Locks"),
     (Page::PrivacyBrowser, "Browser privacy"),
     (Page::PrivacyTraces, "Traces"),
+    (Page::PrivacyPermissions, "Permissions"),
     (Page::Services, "Services"),
     (Page::Power, "Power and appearance"),
     (Page::History, "History"),
@@ -88,7 +91,11 @@ const NAV: [NavGroup; 6] = [
     NavGroup { label: "", pages: &[(Page::Apps, "Installed apps")] },
     NavGroup {
         label: "Privacy",
-        pages: &[(Page::PrivacyBrowser, "Browser"), (Page::PrivacyTraces, "Traces")],
+        pages: &[
+            (Page::PrivacyBrowser, "Browser"),
+            (Page::PrivacyTraces, "Traces"),
+            (Page::PrivacyPermissions, "Permissions"),
+        ],
     },
     NavGroup {
         label: "Performance",
@@ -126,6 +133,7 @@ impl Page {
             Self::Locks => '\u{E72E}',
             Self::PrivacyBrowser => '\u{E774}',
             Self::PrivacyTraces => '\u{E81C}',
+            Self::PrivacyPermissions => '\u{E8D7}',
             Self::Services => '\u{E90F}',
             Self::Power => '\u{E945}',
             Self::History => '\u{E81C}',
@@ -273,6 +281,12 @@ pub struct App {
     lock_truncated: bool,
     lock_error: Option<String>,
     lock_pending: Option<LockHolder>,
+    permissions: Vec<PermissionItem>,
+    permission_scan: Arc<Mutex<PermissionState>>,
+    permission_gen: u64,
+    permission_loaded: bool,
+    permission_pending: Option<(PermissionItem, permissions::Access)>,
+    permission_search: String,
 }
 
 impl App {
@@ -376,6 +390,12 @@ impl App {
             lock_truncated: false,
             lock_error: None,
             lock_pending: None,
+            permissions: Vec::new(),
+            permission_scan: Default::default(),
+            permission_gen: 0,
+            permission_loaded: false,
+            permission_pending: None,
+            permission_search: String::new(),
         };
         let mut app = app;
         app.exclude_text = app.settings.excludes.join("\n");
@@ -465,6 +485,19 @@ impl App {
         };
         let state = self.privacy_scan.clone();
         thread::spawn(move || privacy::run_scan(state, traces, generation));
+    }
+
+    fn start_permissions(&mut self) {
+        self.permission_gen += 1;
+        let generation = self.permission_gen;
+        *lock(&self.permission_scan) = PermissionState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.permission_scan.clone();
+        thread::spawn(move || permissions::run_list(state, generation));
     }
 
     fn start_services(&mut self) {
@@ -747,6 +780,15 @@ impl App {
             }
         }
         {
+            let mut permissions = lock(&self.permission_scan);
+            if permissions.generation == self.permission_gen {
+                if let Some(found) = permissions.result.take() {
+                    self.permissions = found;
+                    self.permission_loaded = true;
+                }
+            }
+        }
+        {
             let mut leftovers = lock(&self.app_leftover_scan);
             if leftovers.generation == self.app_leftover_gen {
                 if let Some(found) = leftovers.result.take() {
@@ -801,6 +843,7 @@ impl App {
             self.privacy.clear();
             self.privacy_for = None;
             self.service_loaded = false;
+            self.permission_loaded = false;
             self.power_plans.clear();
             self.lock_holders.clear();
             if let Some(app) = self.last_uninstalled.clone() {
@@ -833,6 +876,7 @@ impl App {
             || lock(&self.startup_scan).running
             || lock(&self.privacy_scan).running
             || lock(&self.service_scan).running
+            || lock(&self.permission_scan).running
             || lock(&self.lock_scan).running
             || lock(&self.app_leftover_scan).running
             || !self.icon_pending.is_empty();
@@ -871,6 +915,7 @@ impl eframe::App for App {
                 Page::Locks => self.locks_page(ui),
                 Page::PrivacyBrowser => self.privacy_page(ui, false),
                 Page::PrivacyTraces => self.privacy_page(ui, true),
+                Page::PrivacyPermissions => self.permissions_page(ui),
                 Page::Services => self.services_page(ui),
                 Page::Power => self.power_page(ui),
                 Page::History => self.history_page(ui),
@@ -882,6 +927,7 @@ impl eframe::App for App {
         self.undo_dialog(ctx);
         self.startup_dialog(ctx);
         self.service_dialog(ctx);
+        self.permission_dialog(ctx);
         self.repair_dialog(ctx);
         self.lock_dialog(ctx);
         self.job_dialog(ctx);
@@ -1158,6 +1204,153 @@ impl App {
             bar(ui, ui.available_width(), 4.0, fraction, p.accent);
             ui.add_space(8.0);
         }
+    }
+}
+
+fn capability_icon(capability: permissions::Capability) -> char {
+    match capability {
+        permissions::Capability::Camera => '\u{E722}',
+        permissions::Capability::Microphone => '\u{E720}',
+        permissions::Capability::Location => '\u{E707}',
+        permissions::Capability::Notifications => '\u{EA8F}',
+    }
+}
+
+fn permission_columns(ui: &Ui) -> (f32, f32) {
+    let slot = 72.0;
+    let name = (ui.available_width() - slot * 4.0).max(140.0);
+    (name, slot)
+}
+
+fn permission_header(ui: &mut Ui) {
+    let p = palette(ui);
+    let (name, slot) = permission_columns(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::hover());
+    cell(ui, egui::Rect::from_min_size(rect.min, egui::vec2(name, 40.0)), Layout::left_to_right(Align::Center), |ui| {
+        ui.label(RichText::new("App").small().color(p.muted));
+    });
+    for (i, capability) in permissions::CAPABILITIES.iter().enumerate() {
+        let slot_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + name + slot * i as f32, rect.top()),
+            egui::vec2(slot, 40.0),
+        );
+        cell(ui, slot_rect, Layout::top_down(Align::Center), |ui| {
+            ui.label(theme::icon(capability_icon(*capability), 16.0).color(p.accent));
+            ui.label(RichText::new(capability.label()).small().color(p.muted));
+        });
+    }
+}
+
+fn permission_choices(item: &permissions::PermissionItem, master: bool) -> &'static [permissions::Access] {
+    if item.access == permissions::Access::Prompt {
+        permissions::Access::choices(item.capability, false)
+    } else {
+        permissions::Access::choices(item.capability, master)
+    }
+}
+
+fn permission_next(item: &permissions::PermissionItem, master: bool) -> permissions::Access {
+    let choices = permission_choices(item, master);
+    let index = choices.iter().position(|choice| *choice == item.access).unwrap_or(0);
+    choices[(index + 1) % choices.len()]
+}
+
+fn permission_color(ui: &Ui, access: permissions::Access) -> egui::Color32 {
+    let p = palette(ui);
+    match access {
+        permissions::Access::Allow => p.accent,
+        permissions::Access::Prompt => p.warn,
+        permissions::Access::Deny => p.muted,
+    }
+}
+
+fn permission_slot(
+    ui: &mut Ui,
+    capability: permissions::Capability,
+    item: Option<&permissions::PermissionItem>,
+    master: bool,
+    pending: &mut Option<(permissions::PermissionItem, permissions::Access)>,
+) {
+    let p = palette(ui);
+    let id = item.map(|item| item.id.as_str()).unwrap_or(capability.label());
+    ui.push_id(id, |ui| {
+        ui.vertical_centered(|ui| {
+            let sense = if item.is_some_and(|item| !item.locked) { Sense::click() } else { Sense::hover() };
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), sense);
+            let Some(item) = item else {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    capability_icon(capability).to_string(),
+                    egui::FontId::new(20.0, egui::FontFamily::Name("icons".into())),
+                    p.muted.gamma_multiply(0.45),
+                );
+                response.on_hover_text(format!("{} is not listed for this app.", capability.label()));
+                return;
+            };
+            let color = if item.locked {
+                permission_color(ui, item.access).gamma_multiply(0.55)
+            } else {
+                permission_color(ui, item.access)
+            };
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                capability_icon(capability).to_string(),
+                egui::FontId::new(20.0, egui::FontFamily::Name("icons".into())),
+                color,
+            );
+            if item.locked {
+                ui.painter().text(
+                    rect.right_bottom() + egui::vec2(-4.0, -4.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    '\u{E72E}'.to_string(),
+                    egui::FontId::new(10.0, egui::FontFamily::Name("icons".into())),
+                    p.muted,
+                );
+            }
+            let hover = if item.locked {
+                format!("{} · {}. {}", item.capability.label(), item.access.label(), item.lock_reason)
+            } else {
+                format!("{} · {}", item.capability.label(), item.access.label())
+            };
+            let response = response.on_hover_text(hover);
+            if !item.locked {
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if response.clicked() {
+                    *pending = Some((item.clone(), permission_next(item, master)));
+                }
+            }
+        });
+    });
+}
+
+fn permission_board_row(
+    ui: &mut Ui,
+    row: &permissions::PermissionRow,
+    master: bool,
+    pending: &mut Option<(permissions::PermissionItem, permissions::Access)>,
+) {
+    let (name_w, slot) = permission_columns(ui);
+    let row_h = 56.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::hover());
+    two_lines(
+        ui,
+        egui::Rect::from_min_size(rect.min, egui::vec2(name_w - 8.0, row_h)),
+        &row.name,
+        &row.detail,
+    );
+    for (i, capability) in permissions::CAPABILITIES.iter().enumerate() {
+        let slot_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + name_w + slot * i as f32, rect.top()),
+            egui::vec2(slot, row_h),
+        );
+        cell(ui, slot_rect, Layout::top_down(Align::Center), |ui| {
+            ui.add_space(10.0);
+            permission_slot(ui, *capability, row.slots[capability.index()].as_ref(), master, pending);
+        });
     }
 }
 
@@ -1765,7 +1958,7 @@ impl App {
 impl App {
     fn history_page(&mut self, ui: &mut Ui) {
         let p = palette(ui);
-        Self::title(ui, "History", "Moves and redirected caches can be undone here. Recycled items can be restored from the Recycle Bin.", |_| {});
+        Self::title(ui, "History", "Moves, redirected caches, startup, services, and permissions can be undone here. Recycled items can be restored from the Recycle Bin.", |_| {});
         let entries = match &self.history {
             Ok(e) if e.is_empty() => {
                 ui.label(RichText::new("Nothing yet.").color(p.muted));
@@ -1804,6 +1997,9 @@ impl App {
                         Action::ServiceOff => "Disabled",
                         Action::ServiceOn => "Enabled",
                         Action::RemoveListing => "Removed listing",
+                        Action::PermissionAllow => "Enabled",
+                        Action::PermissionDeny => "Disabled",
+                        Action::PermissionAsk => "Ask first",
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
@@ -2030,6 +2226,84 @@ impl App {
                 }
             });
         });
+    }
+
+    fn permissions_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.permission_scan).running;
+        let mut refresh = false;
+        Self::title(
+            ui,
+            "Permissions",
+            "Click an icon to cycle Enable, Ask, or Disable. Blue is on, yellow asks first, grey is off. Nothing changes until you confirm.",
+            |ui| {
+                refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
+            },
+        );
+        if !scanning && (refresh || !self.permission_loaded) {
+            self.start_permissions();
+        }
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut self.permission_search).hint_text("Search apps").desired_width(260.0).margin(Margin::symmetric(8, 6)));
+            if ui.button("Windows Settings").clicked() {
+                let _ = shell_open("open", "ms-settings:privacy", "");
+            }
+        });
+        ui.add_space(8.0);
+        let scanning = scanning || lock(&self.permission_scan).running;
+        if scanning {
+            let stage = lock(&self.permission_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.permissions.is_empty() {
+                return;
+            }
+        }
+        let needle = self.permission_search.trim().to_lowercase();
+        let board = permissions::board(&self.permissions);
+        if self.permissions.iter().any(|item| item.capability == permissions::Capability::Location && item.locked) {
+            ui.label(RichText::new("Windows has turned location off for this PC. Restart as administrator to change it.").small().color(p.warn));
+            ui.add_space(6.0);
+        }
+        Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
+            permission_header(ui);
+        });
+        ui.add_space(4.0);
+        let mut pending = None;
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if let Some(row) = &board.account {
+                permission_board_row(ui, row, true, &mut pending);
+            }
+            if let Some(row) = &board.desktop {
+                ui.separator();
+                permission_board_row(ui, row, true, &mut pending);
+            }
+        });
+        ui.add_space(8.0);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut shown = 0;
+                for row in &board.apps {
+                    let text = format!("{} {}", row.name, row.detail).to_lowercase();
+                    if !needle.is_empty() && !text.contains(&needle) {
+                        continue;
+                    }
+                    if shown > 0 {
+                        ui.separator();
+                    }
+                    permission_board_row(ui, row, false, &mut pending);
+                    shown += 1;
+                }
+                if shown == 0 {
+                    ui.label(RichText::new("No apps match that search.").color(p.muted));
+                }
+            });
+        });
+        if let Some(choice) = pending {
+            self.permission_pending = Some(choice);
+        }
     }
 
     fn services_page(&mut self, ui: &mut Ui) {
@@ -2610,6 +2884,8 @@ impl App {
                 ui.label("This restores the service's previous start type.");
             } else if e.action == Action::RemoveListing {
                 ui.label("This puts the uninstall listing back in Windows.");
+            } else if matches!(e.action, Action::PermissionAllow | Action::PermissionDeny | Action::PermissionAsk) {
+                ui.label("This puts the previous camera, microphone, location, or notification setting back.");
             } else {
                 ui.label("New cache files will go to their original location again. Cleared files are not restored.");
             }
@@ -2849,6 +3125,36 @@ impl App {
         }
         if go || cancel || closed {
             self.service_pending = None;
+        }
+    }
+
+    fn permission_dialog(&mut self, ctx: &egui::Context) {
+        let Some((item, want)) = self.permission_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "permission", |ui| {
+            let verb = want.label();
+            ui.label(strong(format!("{verb} {} for {}?", item.capability.label(), item.name), 20.0));
+            ui.label(format!("{} · {}", item.capability.label(), item.detail));
+            ui.label("History can undo this change.");
+            if item.capability == permissions::Capability::Location {
+                ui.label("Location is also controlled for this whole PC. If Windows has it off, DiskWise leaves it locked.");
+            }
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, verb).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            if let Err(e) = permissions::set_access(&item, want, self.settings.dry_run) {
+                self.notice = Some(e);
+            } else if self.settings.dry_run {
+                self.notice = Some("Dry run: the permission was not changed.".into());
+            }
+            self.permission_loaded = false;
+            self.history = history::load();
+        }
+        if go || cancel || closed {
+            self.permission_pending = None;
         }
     }
 
