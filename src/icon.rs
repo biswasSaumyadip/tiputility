@@ -29,9 +29,13 @@ pub struct RgbaIcon {
 }
 
 fn com_once() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| unsafe {
-        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    thread_local! {
+        static ONCE: Once = Once::new();
+    }
+    ONCE.with(|once| {
+        once.call_once(|| unsafe {
+            let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        });
     });
 }
 

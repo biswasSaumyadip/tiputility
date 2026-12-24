@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -25,7 +26,7 @@ use crate::scan::{file_item, folder_item, run_scan};
 use crate::schedule::{self, Settings};
 use crate::startup::{self, StartupItem};
 use crate::theme::{self, bar, card, cell, palette, strong};
-use crate::winutil::{can_modify, drive_of, drive_root, is_admin, list_drives, shell_open};
+use crate::winutil::{can_modify, drive_root, is_admin, list_drives, shell_open};
 
 const LOW_SPACE: u64 = 15 * 1024 * 1024 * 1024;
 
@@ -140,6 +141,35 @@ enum AppSort {
     Date,
 }
 
+struct AppIconJob {
+    key: String,
+    display: String,
+    uninstall: String,
+    location: Option<PathBuf>,
+}
+
+fn start_icon_worker() -> (Sender<AppIconJob>, Receiver<(String, Option<crate::icon::RgbaIcon>)>) {
+    let (icon_tx, job_rx) = mpsc::channel::<AppIconJob>();
+    let (done_tx, icon_rx) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(job) = job_rx.recv() {
+            let icon = crate::icon::from_app(&job.display, &job.uninstall, job.location.as_deref());
+            let _ = done_tx.send((job.key, icon));
+        }
+    });
+    (icon_tx, icon_rx)
+}
+
+fn app_on_drive(app: &InstalledApp, source: char) -> bool {
+    if app.folder_present {
+        app.drive == Some(source)
+    } else if let Some(letter) = app.drive {
+        app.broken.is_some() || letter == source
+    } else {
+        source == 'C' || app.broken.is_some()
+    }
+}
+
 pub struct App {
     page: Page,
     admin: bool,
@@ -165,6 +195,8 @@ pub struct App {
     search_gen: u64,
 
     apps: Arc<Mutex<AppsState>>,
+    apps_view: Vec<InstalledApp>,
+    apps_view_key: Option<(u64, String, AppSort, bool, char)>,
     app_sort: AppSort,
     app_search: String,
     removing: Option<InstalledApp>,
@@ -231,6 +263,9 @@ pub struct App {
     service_search: String,
     power_plans: Vec<PowerPlan>,
     icons: HashMap<String, Option<TextureHandle>>,
+    icon_tx: Sender<AppIconJob>,
+    icon_rx: Receiver<(String, Option<crate::icon::RgbaIcon>)>,
+    icon_pending: HashSet<String>,
     lock_path: String,
     lock_holders: Vec<LockHolder>,
     lock_scan: Arc<Mutex<LockState>>,
@@ -243,6 +278,7 @@ pub struct App {
 impl App {
     pub fn new(ctx: &egui::Context, page: Page) -> Self {
         theme::install(ctx);
+        let (icon_tx, icon_rx) = start_icon_worker();
         let drives = list_drives();
         let source = 'C';
         let dest = drives.iter().filter(|d| d.letter != source).max_by_key(|d| d.free).map(|d| d.letter);
@@ -268,6 +304,8 @@ impl App {
             search_scan: Default::default(),
             search_gen: 0,
             apps: Default::default(),
+            apps_view: Vec::new(),
+            apps_view_key: None,
             app_sort: AppSort::Size,
             app_search: String::new(),
             removing: None,
@@ -328,6 +366,9 @@ impl App {
             service_search: String::new(),
             power_plans: Vec::new(),
             icons: HashMap::new(),
+            icon_tx: icon_tx,
+            icon_rx: icon_rx,
+            icon_pending: HashSet::new(),
             lock_path: String::new(),
             lock_holders: Vec::new(),
             lock_scan: Default::default(),
@@ -540,10 +581,26 @@ impl App {
     fn start_apps(&self) {
         let mut s = lock(&self.apps);
         if !s.running {
-            *s = AppsState { running: true, ..Default::default() };
+            s.running = true;
             let state = self.apps.clone();
             thread::spawn(move || apps::run_load(state));
         }
+    }
+
+    fn app_icon(&mut self, _ctx: &egui::Context, app: &InstalledApp) -> Option<TextureHandle> {
+        let key = format!("app:{}:{}", app.name, app.uninstall);
+        if let Some(cached) = self.icons.get(&key) {
+            return cached.clone();
+        }
+        if self.icon_pending.insert(key.clone()) {
+            let _ = self.icon_tx.send(AppIconJob {
+                key,
+                display: app.icon.clone(),
+                uninstall: app.uninstall.clone(),
+                location: app.location.clone(),
+            });
+        }
+        None
     }
 
     fn texture(&mut self, ctx: &egui::Context, key: &str, load: impl FnOnce() -> Option<crate::icon::RgbaIcon>) -> Option<TextureHandle> {
@@ -698,6 +755,18 @@ impl App {
                 }
             }
         }
+        while let Ok((key, icon)) = self.icon_rx.try_recv() {
+            self.icon_pending.remove(&key);
+            let handle = icon.map(|icon| {
+                ctx.load_texture(
+                    &key,
+                    egui::ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.pixels),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            self.icons.insert(key, handle);
+            ctx.request_repaint();
+        }
         {
             let mut locks = lock(&self.lock_scan);
             if locks.generation == self.lock_gen {
@@ -765,7 +834,8 @@ impl App {
             || lock(&self.privacy_scan).running
             || lock(&self.service_scan).running
             || lock(&self.lock_scan).running
-            || lock(&self.app_leftover_scan).running;
+            || lock(&self.app_leftover_scan).running
+            || !self.icon_pending.is_empty();
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1509,9 +1579,9 @@ fn split_treemap<'a>(items: &[&'a explorer::Row], rect: egui::Rect, out: &mut Ve
 impl App {
     fn apps_page(&mut self, ui: &mut Ui) {
         let p = palette(ui);
-        let (running, loaded, mut list) = {
+        let (running, loaded, generation) = {
             let s = lock(&self.apps);
-            (s.running, s.loaded, s.apps.clone())
+            (s.running, s.loaded, s.generation)
         };
         if !running && !loaded {
             self.start_apps();
@@ -1537,6 +1607,8 @@ impl App {
         });
         if refresh {
             self.icons.retain(|k, _| !k.starts_with("app:"));
+            self.icon_pending.retain(|k| !k.starts_with("app:"));
+            self.apps_view_key = None;
             self.start_apps();
         }
         ui.horizontal(|ui| {
@@ -1625,21 +1697,25 @@ impl App {
         }
 
         let needle = self.app_search.trim().to_lowercase();
-        list.retain(|a| {
-            let text = a.name.to_lowercase().contains(&needle) || a.publisher.to_lowercase().contains(&needle);
-            let on_drive = match a.location.as_ref().or(a.listed_location.as_ref()) {
-                Some(path) if path.exists() => drive_of(path) == Some(self.source),
-                Some(path) => a.broken.is_some() || drive_of(path) == Some(self.source),
-                None => self.source == 'C' || a.broken.is_some(),
-            };
-            text && on_drive && (!self.app_broken_only || a.broken.is_some())
-        });
-        match self.app_sort {
-            AppSort::Size => list.sort_by_key(|a| std::cmp::Reverse(a.size)),
-            AppSort::Name => list.sort_by_key(|a| a.name.to_lowercase()),
-            AppSort::Date => list.sort_by(|a, b| b.installed.cmp(&a.installed)),
+        let view_key = (generation, needle.clone(), self.app_sort, self.app_broken_only, self.source);
+        if self.apps_view_key.as_ref() != Some(&view_key) {
+            let mut list = lock(&self.apps).apps.clone();
+            list.retain(|a| {
+                let text = needle.is_empty()
+                    || a.name.to_lowercase().contains(&needle)
+                    || a.publisher.to_lowercase().contains(&needle);
+                text && app_on_drive(a, self.source) && (!self.app_broken_only || a.broken.is_some())
+            });
+            match self.app_sort {
+                AppSort::Size => list.sort_by_key(|a| std::cmp::Reverse(a.size)),
+                AppSort::Name => list.sort_by_key(|a| a.name.to_lowercase()),
+                AppSort::Date => list.sort_by(|a, b| b.installed.cmp(&a.installed)),
+            }
+            self.apps_view = list;
+            self.apps_view_key = Some(view_key);
         }
-        ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 48.0, list.len(), |ui, range| {
+        let list = self.apps_view.clone();
+        ScrollArea::vertical().id_salt("apps-list").auto_shrink([false, false]).show_rows(ui, 56.0, list.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for app in &list[range] {
                 let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 12.0, 56.0), Sense::hover());
@@ -1651,11 +1727,7 @@ impl App {
                 let (rest, size) = rest.split_left_right_at_x(rest.right() - 90.0);
                 let (name, date) = rest.split_left_right_at_x(rest.right() - 100.0);
                 let (icon_rect, name) = name.split_left_right_at_x(name.left() + 28.0);
-                let texture = self.texture(
-                    ui.ctx(),
-                    &format!("app:{}:{}", app.name, app.uninstall),
-                    || crate::icon::from_app(&app.icon, &app.uninstall, app.location.as_deref()),
-                );
+                let texture = self.app_icon(ui.ctx(), app);
                 cell(ui, icon_rect, Layout::left_to_right(Align::Center), |ui| {
                     Self::show_icon(ui, texture, '\u{E71D}');
                 });
@@ -2509,8 +2581,14 @@ impl App {
                 self.notice = Some(e);
             } else {
                 self.history = history::load();
-                *lock(&self.apps) = AppsState::default();
-                self.start_apps();
+                {
+                    let mut apps = lock(&self.apps);
+                    apps.apps.retain(|listed| {
+                        listed.key_name != app.key_name || listed.hive_machine != app.hive_machine || listed.wow64 != app.wow64
+                    });
+                    apps.generation = apps.generation.wrapping_add(1);
+                }
+                self.apps_view_key = None;
             }
         }
         if go || cancel || closed {

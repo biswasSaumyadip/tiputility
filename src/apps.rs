@@ -37,12 +37,17 @@ pub struct InstalledApp {
     pub listed_location: Option<PathBuf>,
     /// Why this listing looks broken, if it does.
     pub broken: Option<String>,
+    /// Drive letter of the install folder, if one is listed.
+    pub drive: Option<char>,
+    /// True when the listed install folder is present.
+    pub folder_present: bool,
 }
 
 #[derive(Default)]
 pub struct AppsState {
     pub running: bool,
     pub loaded: bool,
+    pub generation: u64,
     pub apps: Vec<InstalledApp>,
 }
 
@@ -74,6 +79,8 @@ fn read_all() -> Vec<InstalledApp> {
                 continue;
             }
             let location = listed_location.as_ref().filter(|p| p.is_dir()).cloned();
+            let folder_present = location.is_some();
+            let drive = listed_location.as_ref().and_then(|p| crate::winutil::drive_of(p));
             let icon = {
                 let display = text("DisplayIcon");
                 if !display.is_empty() {
@@ -102,6 +109,8 @@ fn read_all() -> Vec<InstalledApp> {
                 key_name,
                 listed_location,
                 broken: None,
+                drive,
+                folder_present,
             };
             app.broken = broken_reason(&app);
             out.push(app);
@@ -155,7 +164,11 @@ pub fn install_locations() -> Vec<PathBuf> {
 
 pub fn run_load(state: Arc<Mutex<AppsState>>) {
     let apps = read_all();
-    lock(&state).apps = apps.clone();
+    {
+        let mut s = lock(&state);
+        s.apps = apps.clone();
+        s.generation = s.generation.wrapping_add(1);
+    }
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         for _ in 0..4 {
@@ -166,8 +179,13 @@ pub fn run_load(state: Arc<Mutex<AppsState>>) {
                     let size = folder_size(dir, None);
                     if size > 0 {
                         let mut s = lock(&state);
-                        s.apps[i].size = size;
-                        s.apps[i].measured = true;
+                        if let Some(listed) = s.apps.iter_mut().find(|listed| {
+                            listed.key_name == app.key_name && listed.hive_machine == app.hive_machine && listed.wow64 == app.wow64
+                        }) {
+                            listed.size = size;
+                            listed.measured = true;
+                            s.generation = s.generation.wrapping_add(1);
+                        }
                     }
                 }
             });
@@ -176,6 +194,7 @@ pub fn run_load(state: Arc<Mutex<AppsState>>) {
     let mut s = lock(&state);
     s.running = false;
     s.loaded = true;
+    s.generation = s.generation.wrapping_add(1);
 }
 
 /// Split an uninstall command into program and arguments.
