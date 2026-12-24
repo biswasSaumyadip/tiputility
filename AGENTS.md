@@ -1,0 +1,21 @@
+# SpaceShift agent rules
+
+Read the current sources before editing. Do not invent APIs, paths, or Windows behavior.
+
+## Safety
+
+- Interactive work must go through the Review dialog. Never skip confirmation.
+- Call `remove_tree`, `recycle`, and `empty_recycle_bin` only from `job::apply`.
+- Interactive jobs require `Confirm::from_review()`. Scheduled jobs require `ScheduledClean::from_cli()` and may only Clean allowlisted cache IDs.
+- Never widen `can_clean` or `can_modify` without tests that still block Windows, Program Files, profile roots, path traversal, and forward-slash system paths.
+- Never add a registry cleaner, auto-delete, or scheduled Delete, Move, Empty Bin, or Hibernate.
+- Browser cleanup must never list passwords or bookmarks.
+- Duplicate extras default to Recycle, not Delete.
+- Startup actions are Disable/Enable with a backup. Do not delete startup entries.
+
+## Build
+
+- Keep `CARGO_HOME` on `E:\cargo-home` and `CARGO_TARGET_DIR` on this crate's `target` folder.
+- Put Scoop MinGW first on PATH, as `run.bat` does.
+- Rebuild the release exe after safety or UI changes.
+- Run `cargo test` before treating a change as done.

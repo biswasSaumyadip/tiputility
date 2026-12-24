@@ -1,0 +1,1377 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align, CentralPanel, ComboBox, CornerRadius, Frame, Id, Label, Layout, Margin, Modal,
+    RichText, ScrollArea, Sense, SidePanel, TextEdit, TopBottomPanel, Ui, UiBuilder,
+};
+
+use crate::apps::{self, AppsState, InstalledApp};
+use crate::dupes::{self, DupeGroup, DupeState};
+use crate::explorer::{self, IndexState};
+use crate::history::{self, Entry, Status};
+use crate::job::{run_job, run_undo, Confirm, Options};
+use crate::model::{human, lock, Action, DriveInfo, JobState, Level, Risk, ScanState, Section, Suggestion};
+use crate::retarget::cache_variable;
+use crate::scan::{file_item, folder_item, run_scan};
+use crate::schedule::{self, Settings};
+use crate::startup::{self, StartupItem};
+use crate::theme::{self, bar, card, cell, palette, strong};
+use crate::winutil::{can_modify, drive_of, drive_root, is_admin, list_drives, shell_open};
+
+const LOW_SPACE: u64 = 15 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Overview,
+    Clean,
+    Dupes,
+    Explore,
+    Apps,
+    Startup,
+    History,
+    Settings,
+}
+
+const PAGES: [(Page, &str); 8] = [
+    (Page::Overview, "Overview"),
+    (Page::Clean, "Clean up"),
+    (Page::Dupes, "Duplicates"),
+    (Page::Explore, "Space explorer"),
+    (Page::Apps, "Installed apps"),
+    (Page::Startup, "Startup"),
+    (Page::History, "History"),
+    (Page::Settings, "Settings"),
+];
+
+impl Page {
+    pub fn parse(name: &str) -> Option<Self> {
+        PAGES.iter().find(|(_, label)| label.eq_ignore_ascii_case(name)).map(|(p, _)| *p)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppSort {
+    Size,
+    Name,
+    Date,
+}
+
+pub struct App {
+    page: Page,
+    admin: bool,
+    drives: Vec<DriveInfo>,
+    source: char,
+    dest: Option<char>,
+    scan_gen: u64,
+    index_gen: u64,
+    link: bool,
+    redirect_caches: bool,
+
+    scan: Arc<Mutex<ScanState>>,
+    items: Vec<Suggestion>,
+
+    index: Arc<Mutex<IndexState>>,
+    dir: PathBuf,
+    rows: Vec<explorer::Row>,
+    rows_for: Option<PathBuf>,
+
+    apps: Arc<Mutex<AppsState>>,
+    app_sort: AppSort,
+    app_search: String,
+    removing: Option<InstalledApp>,
+
+    pending: Vec<Suggestion>,
+    acknowledged: bool,
+
+    job: Arc<Mutex<JobState>>,
+    job_open: bool,
+    job_was_running: bool,
+
+    history: Result<Vec<Entry>, String>,
+    undoing: Option<Entry>,
+    notice: Option<String>,
+
+    dupes: Arc<Mutex<DupeState>>,
+    dupe_gen: u64,
+    dupe_groups: Vec<DupeGroup>,
+    dupe_extra: String,
+
+    startup: Vec<StartupItem>,
+    startup_loaded: bool,
+    startup_pending: Option<(StartupItem, bool)>,
+
+    settings: Settings,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, page: Page) -> Self {
+        theme::install(ctx);
+        let drives = list_drives();
+        let source = 'C';
+        let dest = drives.iter().filter(|d| d.letter != source).max_by_key(|d| d.free).map(|d| d.letter);
+        let app = Self {
+            page,
+            admin: is_admin(),
+            drives,
+            source,
+            dest,
+            scan_gen: 0,
+            index_gen: 0,
+            link: true,
+            redirect_caches: true,
+            scan: Default::default(),
+            items: Vec::new(),
+            index: Default::default(),
+            dir: drive_root(source),
+            rows: Vec::new(),
+            rows_for: None,
+            apps: Default::default(),
+            app_sort: AppSort::Size,
+            app_search: String::new(),
+            removing: None,
+            pending: Vec::new(),
+            acknowledged: false,
+            job: Default::default(),
+            job_open: false,
+            job_was_running: false,
+            history: history::load(),
+            undoing: None,
+            notice: None,
+            dupes: Default::default(),
+            dupe_gen: 0,
+            dupe_groups: Vec::new(),
+            dupe_extra: String::new(),
+            startup: Vec::new(),
+            startup_loaded: false,
+            startup_pending: None,
+            settings: schedule::load(),
+        };
+        let mut app = app;
+        app.start_scan();
+        app
+    }
+
+    fn start_scan(&mut self) {
+        self.scan_gen += 1;
+        let generation = self.scan_gen;
+        let drive = self.source;
+        *lock(&self.scan) = ScanState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            ..Default::default()
+        };
+        let state = self.scan.clone();
+        thread::spawn(move || run_scan(state, drive, generation));
+    }
+
+    fn start_dupes(&mut self) {
+        self.dupe_gen += 1;
+        let generation = self.dupe_gen;
+        let drive = self.source;
+        let extra = {
+            let text = self.dupe_extra.trim();
+            (!text.is_empty()).then(|| PathBuf::from(text))
+        };
+        *lock(&self.dupes) = DupeState { running: true, generation, stage: "Starting".into(), groups: None };
+        let state = self.dupes.clone();
+        thread::spawn(move || dupes::run_scan(state, drive, extra, generation));
+    }
+
+    fn start_index(&mut self) {
+        self.index_gen += 1;
+        let generation = self.index_gen;
+        let drive = self.source;
+        *lock(&self.index) = IndexState { running: true, generation, ..Default::default() };
+        self.rows_for = None;
+        let state = self.index.clone();
+        thread::spawn(move || explorer::run_index(state, drive_root(drive), generation));
+    }
+
+    fn select_drive(&mut self, letter: char) {
+        if self.source == letter || lock(&self.job).running {
+            return;
+        }
+        self.source = letter;
+        self.items.clear();
+        self.dupe_groups.clear();
+        *lock(&self.dupes) = DupeState::default();
+        self.dir = drive_root(letter);
+        self.rows.clear();
+        self.rows_for = None;
+        *lock(&self.index) = IndexState::default();
+        if self.dest == Some(letter) {
+            self.dest = self
+                .drives
+                .iter()
+                .filter(|d| d.letter != letter)
+                .max_by_key(|d| d.free)
+                .map(|d| d.letter);
+        }
+        self.start_scan();
+    }
+
+    fn start_apps(&self) {
+        let mut s = lock(&self.apps);
+        if !s.running {
+            *s = AppsState { running: true, ..Default::default() };
+            let state = self.apps.clone();
+            thread::spawn(move || apps::run_load(state));
+        }
+    }
+
+    fn dest_root(&self) -> Option<PathBuf> {
+        self.dest.map(|l| PathBuf::from(format!(r"{l}:\Offloaded-from-C")))
+    }
+
+    fn review(&mut self, mut items: Vec<Suggestion>) {
+        // A file inside a selected folder is already covered by that folder.
+        let folders: Vec<PathBuf> =
+            items.iter().filter(|i| i.section == Section::Folder).map(|i| i.path.clone()).collect();
+        items.retain(|i| !folders.iter().any(|f| i.path != *f && i.path.starts_with(f)));
+        self.acknowledged = false;
+        self.pending = items;
+    }
+
+    fn launch_job(&mut self) {
+        let items = std::mem::take(&mut self.pending);
+        let opts = Options {
+            dest: self.dest_root(),
+            link: self.link,
+            redirect_caches: self.redirect_caches,
+            dry_run: self.settings.dry_run,
+        };
+        self.open_job();
+        let job = self.job.clone();
+        thread::spawn(move || run_job(job, items, opts, Confirm::from_review()));
+    }
+
+    fn open_job(&mut self) {
+        *lock(&self.job) = JobState { running: true, ..Default::default() };
+        self.job_open = true;
+        self.job_was_running = true;
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        {
+            let mut scan = lock(&self.scan);
+            if scan.generation == self.scan_gen {
+                if let Some(found) = scan.result.take() {
+                    self.items = found;
+                }
+            }
+        }
+        {
+            let mut dupes = lock(&self.dupes);
+            if dupes.generation == self.dupe_gen {
+                if let Some(found) = dupes.groups.take() {
+                    self.dupe_groups = found;
+                }
+            }
+        }
+        let running = lock(&self.job).running;
+        if self.job_was_running && !running {
+            self.drives = list_drives();
+            self.history = history::load();
+            *lock(&self.index) = IndexState::default();
+            self.rows_for = None;
+            self.items.clear();
+            self.drives = list_drives();
+            self.start_scan();
+            self.startup_loaded = false;
+        }
+        self.job_was_running = running;
+        let busy = running
+            || lock(&self.scan).running
+            || lock(&self.index).running
+            || lock(&self.apps).running
+            || lock(&self.dupes).running;
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn total(&self, f: impl Fn(&Suggestion) -> bool) -> u64 {
+        self.items.iter().filter(|i| f(i)).map(|i| i.size).sum()
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.sidebar(ctx);
+        if self.page == Page::Clean || self.page == Page::Dupes {
+            self.selection_bar(ctx);
+        }
+        let bg = ctx.style().visuals.panel_fill;
+        CentralPanel::default()
+            .frame(Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 12 }))
+            .show(ctx, |ui| match self.page {
+                Page::Overview => self.overview(ui),
+                Page::Clean => self.clean(ui),
+                Page::Dupes => self.dupes_page(ui),
+                Page::Explore => self.explore(ui),
+                Page::Apps => self.apps_page(ui),
+                Page::Startup => self.startup_page(ui),
+                Page::History => self.history_page(ui),
+                Page::Settings => self.settings_page(ui),
+            });
+        self.confirm_dialog(ctx);
+        self.uninstall_dialog(ctx);
+        self.undo_dialog(ctx);
+        self.startup_dialog(ctx);
+        self.job_dialog(ctx);
+        self.notice_dialog(ctx);
+    }
+}
+
+// ---- Shell -------------------------------------------------------------------------------
+
+impl App {
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        SidePanel::left("nav")
+            .exact_width(212.0)
+            .resizable(false)
+            .frame(Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(Margin::same(12)))
+            .show(ctx, |ui| {
+                let p = palette(ui);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(strong("SpaceShift", 18.0));
+                });
+                ui.add_space(12.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (page, label) in PAGES {
+                    let selected = self.page == page;
+                    let size = egui::vec2(ui.available_width(), 36.0);
+                    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+                    if selected || r.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+                    }
+                    if selected {
+                        let mark = egui::Rect::from_center_size(
+                            rect.left_center() + egui::vec2(2.0, 0.0),
+                            egui::vec2(3.0, 16.0),
+                        );
+                        ui.painter().rect_filled(mark, CornerRadius::same(2), p.accent);
+                    }
+                    cell(ui, rect.shrink2(egui::vec2(14.0, 0.0)), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(if selected { strong(label, 14.0) } else { RichText::new(label) });
+                    });
+                    r.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
+                    });
+                    if r.clicked() {
+                        self.page = page;
+                    }
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.add_space(4.0);
+                    if self.admin {
+                        ui.label(RichText::new("Running as administrator").small().color(p.muted));
+                    } else if ui
+                        .button("Restart as administrator")
+                        .on_hover_text("Needed for Windows files and system-wide settings")
+                        .clicked()
+                    {
+                        self.restart_as_admin(ctx);
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Drive").small().color(p.muted));
+                    ui.horizontal_wrapped(|ui| {
+                        for d in self.drives.clone() {
+                            let selected = d.letter == self.source;
+                            if ui.selectable_label(selected, format!("{}:", d.letter)).clicked() {
+                                self.select_drive(d.letter);
+                            }
+                        }
+                    });
+                    if let Some(c) = self.drives.iter().find(|d| d.letter == self.source) {
+                        let low = c.free < LOW_SPACE;
+                        let color = if low { p.danger } else { p.accent };
+                        ui.label(RichText::new(format!("{} free on {}:", human(c.free), c.letter)).small().color(p.muted));
+                        bar(ui, ui.available_width(), 6.0, c.used as f32 / c.total.max(1) as f32, color);
+                    }
+                });
+            });
+    }
+
+    fn restart_as_admin(&mut self, ctx: &egui::Context) {
+        if lock(&self.job).running {
+            return;
+        }
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        if shell_open("runas", &exe, "").is_ok() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn title(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
+        let p = palette(ui);
+        ui.horizontal(|ui| {
+            ui.heading(title);
+            ui.with_layout(Layout::right_to_left(Align::Center), right);
+        });
+        ui.label(RichText::new(subtitle).color(p.muted));
+        ui.add_space(10.0);
+    }
+}
+
+// ---- Overview ----------------------------------------------------------------------------
+
+impl App {
+    fn overview(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.scan).running;
+        let mut rescan = false;
+        Self::title(
+            ui,
+            "Overview",
+            &format!("See what is filling {}: and what you can do about it. Click a drive to switch.", self.source),
+            |ui| {
+                rescan = ui.add_enabled(!scanning, egui::Button::new("Scan again")).clicked();
+            },
+        );
+        if rescan {
+            self.start_scan();
+        }
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut picked = None;
+            for d in &self.drives {
+                let system = d.letter == 'C';
+                let selected = d.letter == self.source;
+                card(ui, |ui| {
+                    let low = d.free < LOW_SPACE;
+                    ui.horizontal(|ui| {
+                        let title = if system { "Windows (C:)".into() } else { format!("Drive {}:", d.letter) };
+                        ui.label(strong(if selected { format!("{title}  · selected") } else { title }, 16.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let text = strong(format!("{} free", human(d.free)), 16.0);
+                            ui.label(if low { text.color(p.danger) } else { text });
+                        });
+                    });
+                    let color = if low { p.danger } else { p.accent };
+                    bar(ui, ui.available_width(), if selected { 12.0 } else { 6.0 }, d.used as f32 / d.total.max(1) as f32, color);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} used of {}", human(d.used), human(d.total))).small().color(p.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !selected && ui.button("Manage this drive").clicked() {
+                                picked = Some(d.letter);
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some(letter) = picked {
+                self.select_drive(letter);
+            }
+            ui.add_space(8.0);
+            self.scan_progress(ui);
+
+            let caches = self.total(|i| i.section == Section::Cache);
+            let folders = self.total(|i| i.section == Section::Folder && !i.options.is_empty());
+            let files = self.total(|i| i.section == Section::File);
+            let ready = !scanning;
+            let rows = [
+                (Page::Clean, "Caches and temporary files", "Safe to clear. Apps rebuild what they need.", ready.then_some(caches)),
+                (Page::Clean, "Folders you can move or delete", "Developer tools, downloads and media.", ready.then_some(folders)),
+                (Page::Clean, "Large personal files", "Files over 100 MB in your user folder.", ready.then_some(files)),
+                (Page::Apps, "Installed apps", "Often the largest use of space. Sort by size and uninstall.", None),
+                (Page::Explore, "Space explorer", "Open any folder on the selected drive to see what is inside.", None),
+                (Page::Dupes, "Duplicate files", "Find extra copies in Downloads, Documents, Pictures, Videos, and Desktop.", None),
+                (Page::Startup, "Startup items", "See what launches with Windows. Disable only what you do not need.", None),
+            ];
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, (page, title, detail, size)) in rows.into_iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::click());
+                    if r.hovered() {
+                        ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, 0.0)), CornerRadius::same(5), p.hover);
+                    }
+                    let (left, right) = rect.split_left_right_at_x(rect.right() - 130.0);
+                    two_lines(ui, left, title, detail);
+                    cell(ui, right, Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("›").size(18.0).color(p.muted));
+                        if let Some(size) = size {
+                            ui.label(strong(human(size), 15.0));
+                        }
+                    });
+                    if r.clicked() {
+                        self.page = page;
+                    }
+                }
+            });
+        });
+    }
+
+    fn scan_progress(&self, ui: &mut Ui) {
+        let p = palette(ui);
+        let (running, stage, fraction) = {
+            let s = lock(&self.scan);
+            (s.running, s.stage.clone(), s.fraction)
+        };
+        if running {
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            bar(ui, ui.available_width(), 4.0, fraction, p.accent);
+            ui.add_space(8.0);
+        }
+    }
+}
+
+fn two_lines(ui: &mut Ui, rect: egui::Rect, title: &str, detail: &str) {
+    let p = palette(ui);
+    let inner = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 40.0));
+    cell(ui, inner, Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add(Label::new(strong(title, 14.0)).truncate());
+        ui.add(Label::new(RichText::new(detail).small().color(p.muted)).truncate());
+    });
+}
+
+// ---- Clean up ----------------------------------------------------------------------------
+
+impl App {
+    fn clean(&mut self, ui: &mut Ui) {
+        let scanning = lock(&self.scan).running;
+        let mut rescan = false;
+        Self::title(ui, "Clean up", "Choose what to do with each item. Nothing changes until you confirm.", |ui| {
+            rescan = ui.add_enabled(!scanning, egui::Button::new("Scan again")).clicked();
+        });
+        if rescan {
+            self.start_scan();
+        }
+        self.scan_progress(ui);
+        let can_move = self.drives.iter().any(|d| d.letter != self.source);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (section, name) in [
+                (Section::Cache, "Caches and temporary files"),
+                (Section::Browser, "Browser leftovers"),
+                (Section::Folder, "Folders"),
+                (Section::File, "Large files"),
+                (Section::Windows, "Windows"),
+            ] {
+                let mut group: Vec<&mut Suggestion> =
+                    self.items.iter_mut().filter(|i| i.section == section).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                group.sort_by_key(|i| std::cmp::Reverse(i.size));
+                section_header(ui, name, &mut group);
+                card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, item) in group.into_iter().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        item_row(ui, item, can_move);
+                    }
+                });
+                ui.add_space(14.0);
+            }
+        });
+    }
+
+    fn selection_bar(&mut self, ctx: &egui::Context) {
+        let chosen: Vec<Suggestion> = if self.page == Page::Dupes {
+            dupes::extras(&self.dupe_groups)
+        } else {
+            self.items.iter().filter(|i| i.selected).cloned().collect()
+        };
+        if chosen.is_empty() {
+            return;
+        }
+        let fill = ctx.style().visuals.window_fill;
+        TopBottomPanel::bottom("selection")
+            .frame(Frame::new().fill(fill).inner_margin(Margin::symmetric(28, 12)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let size: u64 = chosen.iter().map(|i| i.size).sum();
+                    ui.label(strong(format!("{} selected, {}", chosen.len(), human(size)), 15.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let idle = !lock(&self.job).running;
+                        if theme::primary(ui, idle, "Review").clicked() {
+                            self.review(chosen);
+                        }
+                        if ui.button("Clear selection").clicked() {
+                            self.items.iter_mut().for_each(|i| i.selected = false);
+                            for group in &mut self.dupe_groups {
+                                for file in &mut group.files {
+                                    file.selected = false;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+    }
+}
+
+fn section_header(ui: &mut Ui, name: &str, group: &mut [&mut Suggestion]) {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        ui.label(strong(name, 15.0));
+        ui.label(RichText::new(human(group.iter().map(|i| i.size).sum())).color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if name.starts_with("Caches") || name.starts_with("Browser") {
+                let all = group.iter().all(|i| i.selected);
+                if ui.button(if all { "Select none" } else { "Select all" }).clicked() {
+                    group.iter_mut().for_each(|i| i.selected = !all);
+                }
+            }
+        });
+    });
+}
+
+fn item_row(ui: &mut Ui, item: &mut Suggestion, can_move: bool) {
+    let p = palette(ui);
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), Sense::click());
+    let usable = !item.options.is_empty();
+    if row.hovered() && usable {
+        ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, 0.0)), CornerRadius::same(5), p.hover);
+    }
+    let (rest, size) = rect.split_left_right_at_x(rect.right() - 80.0);
+    let (rest, action) = rest.split_left_right_at_x(rest.right() - 176.0);
+    let (rest, risk) = rest.split_left_right_at_x(rest.right() - 84.0);
+    let (check, text) = rest.split_left_right_at_x(rest.left() + 32.0);
+
+    cell(ui, check, Layout::left_to_right(Align::Center), |ui| {
+        ui.add_enabled(usable, egui::Checkbox::without_text(&mut item.selected));
+    });
+    two_lines(ui, text, &item.title, &item.detail);
+    cell(ui, risk, Layout::left_to_right(Align::Center), |ui| {
+        let color = match item.risk {
+            Risk::Low => p.muted,
+            Risk::Medium => p.warn,
+            Risk::High => p.danger,
+        };
+        if usable {
+            ui.label(RichText::new(item.risk.label()).small().color(color))
+                .on_hover_text(format!("{}\n\n{}", item.risk.advice(), item.detail));
+        }
+    });
+    cell(ui, action, Layout::left_to_right(Align::Center), |ui| {
+        if !usable {
+            ui.label(RichText::new("Use its own settings").small().color(p.muted));
+        } else if item.options.len() == 1 {
+            ui.label(item.action.label()).on_hover_text(item.risk.advice());
+        } else {
+            if !can_move && item.action == Action::Move {
+                item.action = Action::Recycle;
+            }
+            ComboBox::from_id_salt(&item.id).width(150.0).selected_text(item.action.label()).show_ui(ui, |ui| {
+                for &a in item.options.iter().filter(|&&a| can_move || a != Action::Move) {
+                    if ui.selectable_value(&mut item.action, a, a.label()).clicked() {
+                        item.selected = true;
+                    }
+                }
+            });
+        }
+    });
+    cell(ui, size, Layout::right_to_left(Align::Center), |ui| {
+        ui.label(strong(human(item.size), 14.0));
+    });
+    let row = row.on_hover_text(item.path.display().to_string());
+    if row.clicked() && usable {
+        item.selected = !item.selected;
+    }
+}
+
+// ---- Space explorer ----------------------------------------------------------------------
+
+impl App {
+    fn explore(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let (running, bytes, unreadable, sizes) = {
+            let s = lock(&self.index);
+            (s.running, s.bytes, s.unreadable, s.sizes.clone())
+        };
+        let mut refresh = false;
+        Self::title(ui, "Space explorer", &format!("Folders on {}:, largest first.", self.source), |ui| {
+            refresh = ui.add_enabled(!running, egui::Button::new("Refresh")).clicked();
+        });
+        if refresh || (!running && sizes.is_none()) {
+            self.start_index();
+            return;
+        }
+        let Some(sizes) = sizes else {
+            let used = self.drives.iter().find(|d| d.letter == self.source).map_or(1, |d| d.used.max(1));
+            ui.label(RichText::new(format!("Measuring {}:… {} so far", self.source, human(bytes))).color(p.muted));
+            bar(ui, ui.available_width(), 4.0, bytes as f32 / used as f32, p.accent);
+            return;
+        };
+        while !self.dir.is_dir() && self.dir.pop() {}
+        if self.rows_for.as_ref() != Some(&self.dir) {
+            self.rows = explorer::list(&self.dir, &sizes);
+            self.rows_for = Some(self.dir.clone());
+        }
+
+        let mut go: Option<PathBuf> = None;
+        ui.horizontal_wrapped(|ui| {
+            let mut crumbs: Vec<&Path> = self.dir.ancestors().collect();
+            crumbs.reverse();
+            for (i, c) in crumbs.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("›").color(p.muted));
+                }
+                let name = c.file_name().map_or(format!("{}:", self.source).into(), |n| n.to_string_lossy());
+                if i + 1 == crumbs.len() {
+                    ui.label(strong(name, 14.0));
+                } else if ui.link(name).clicked() {
+                    go = Some(c.to_path_buf());
+                }
+            }
+        });
+        let total = sizes.get(&self.dir).copied().unwrap_or(0);
+        let mut note = format!("{} in this folder", human(total));
+        if unreadable > 0 && !self.admin {
+            note += &format!(". {unreadable} folders on {}: could not be read without administrator rights", self.source);
+        }
+        ui.label(RichText::new(note).small().color(p.muted));
+        ui.add_space(4.0);
+
+        let mut act: Option<(explorer::Row, Action)> = None;
+        let can_move = self.drives.iter().any(|d| d.letter != self.source);
+        ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 40.0, self.rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in &self.rows[range] {
+                let width = ui.available_width() - 12.0;
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(width, 48.0 - 8.0 + 8.0), Sense::click());
+                if r.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+                }
+                let inner = rect.shrink2(egui::vec2(10.0, 0.0));
+                let (rest, menu) = inner.split_left_right_at_x(inner.right() - 90.0);
+                let (rest, size) = rest.split_left_right_at_x(rest.right() - 90.0);
+                let (name, share) = rest.split_left_right_at_x(rest.right() - 190.0);
+                cell(ui, name, Layout::left_to_right(Align::Center), |ui| {
+                    let text = if row.is_dir { strong(&row.name, 14.0) } else { RichText::new(&row.name) };
+                    ui.add(Label::new(text).truncate());
+                });
+                cell(ui, share, Layout::left_to_right(Align::Center), |ui| {
+                    bar(ui, 170.0, 6.0, row.size as f32 / total.max(1) as f32, p.accent);
+                });
+                cell(ui, size, Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(human(row.size));
+                });
+                cell(ui, menu, Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button("Actions", |ui| {
+                        if ui.button("Show in File Explorer").clicked() {
+                            let _ = shell_open("open", "explorer.exe", &format!("/select,\"{}\"", row.path.display()));
+                            ui.close_menu();
+                        }
+                        if can_modify(&row.path) {
+                            for a in [Action::Move, Action::Recycle, Action::Delete] {
+                                if a == Action::Move && !can_move {
+                                    continue;
+                                }
+                                if ui.button(format!("{}…", a.label())).clicked() {
+                                    act = Some((row.clone(), a));
+                                    ui.close_menu();
+                                }
+                            }
+                        } else {
+                            ui.label(RichText::new("Protected from changes here").small().color(p.muted));
+                        }
+                    });
+                });
+                if r.clicked() && row.is_dir {
+                    go = Some(row.path.clone());
+                }
+            }
+        });
+        if let Some((row, action)) = act {
+            let item = if row.is_dir { folder_item(&row.path, row.size) } else { file_item(&row.path, row.size) };
+            self.review(vec![Suggestion { action, ..item }]);
+        }
+        if let Some(dir) = go {
+            self.dir = dir;
+        }
+    }
+}
+
+// ---- Installed apps ----------------------------------------------------------------------
+
+impl App {
+    fn apps_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let (running, loaded, mut list) = {
+            let s = lock(&self.apps);
+            (s.running, s.loaded, s.apps.clone())
+        };
+        if !running && !loaded {
+            self.start_apps();
+        }
+        let mut refresh = false;
+        Self::title(ui, "Installed apps", "Uninstalling opens the app's own uninstaller.", |ui| {
+            refresh = ui.add_enabled(!running, egui::Button::new("Refresh")).clicked();
+            if ui.button("Store apps").on_hover_text("Open Windows Settings, where Store apps can be moved or removed").clicked() {
+                let _ = shell_open("open", "ms-settings:appsfeatures", "");
+            }
+        });
+        if refresh {
+            self.start_apps();
+        }
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut self.app_search).hint_text("Search apps").desired_width(260.0).margin(Margin::symmetric(8, 6)));
+            ui.label(RichText::new("Sort by").color(p.muted));
+            for (sort, name) in [(AppSort::Size, "Size"), (AppSort::Name, "Name"), (AppSort::Date, "Newest")] {
+                ui.selectable_value(&mut self.app_sort, sort, name);
+            }
+            if running {
+                ui.spinner();
+                ui.label(RichText::new("Measuring").color(p.muted));
+            }
+        });
+        ui.add_space(4.0);
+
+        let needle = self.app_search.trim().to_lowercase();
+        list.retain(|a| {
+            let text = a.name.to_lowercase().contains(&needle) || a.publisher.to_lowercase().contains(&needle);
+            let on_drive = match &a.location {
+                Some(path) => drive_of(path) == Some(self.source),
+                None => self.source == 'C',
+            };
+            text && on_drive
+        });
+        match self.app_sort {
+            AppSort::Size => list.sort_by_key(|a| std::cmp::Reverse(a.size)),
+            AppSort::Name => list.sort_by_key(|a| a.name.to_lowercase()),
+            AppSort::Date => list.sort_by(|a, b| b.installed.cmp(&a.installed)),
+        }
+        ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 48.0, list.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for app in &list[range] {
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 12.0, 56.0), Sense::hover());
+                if r.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+                }
+                let inner = rect.shrink2(egui::vec2(10.0, 0.0));
+                let (rest, button) = inner.split_left_right_at_x(inner.right() - 104.0);
+                let (rest, size) = rest.split_left_right_at_x(rest.right() - 90.0);
+                let (name, date) = rest.split_left_right_at_x(rest.right() - 100.0);
+                two_lines(ui, name, &app.name, &app.publisher);
+                cell(ui, date, Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new(&app.installed).small().color(p.muted));
+                });
+                cell(ui, size, Layout::right_to_left(Align::Center), |ui| {
+                    if app.size == 0 {
+                        ui.label(RichText::new("Unknown").color(p.muted));
+                    } else if app.measured {
+                        ui.label(strong(human(app.size), 14.0));
+                    } else {
+                        ui.label(RichText::new(format!("~{}", human(app.size))).color(p.muted))
+                            .on_hover_text("Reported by the installer, not measured");
+                    }
+                });
+                cell(ui, button, Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Uninstall").clicked() {
+                        self.removing = Some(app.clone());
+                    }
+                });
+            }
+        });
+    }
+}
+
+// ---- History -----------------------------------------------------------------------------
+
+impl App {
+    fn history_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        Self::title(ui, "History", "Moves and redirected caches can be undone here. Recycled items can be restored from the Recycle Bin.", |_| {});
+        let entries = match &self.history {
+            Ok(e) if e.is_empty() => {
+                ui.label(RichText::new("Nothing yet.").color(p.muted));
+                return;
+            }
+            Ok(e) => e.clone(),
+            Err(e) => {
+                ui.label(RichText::new(e).color(p.danger));
+                return;
+            }
+        };
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, e) in entries.iter().rev().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+                    let (rest, button) = rect.split_left_right_at_x(rect.right() - 90.0);
+                    let (text, size) = rest.split_left_right_at_x(rest.right() - 90.0);
+                    let what = match e.action {
+                        Action::Clean => "Cleaned",
+                        Action::Move => "Moved",
+                        Action::Recycle => "Recycled",
+                        Action::Delete => "Deleted",
+                        Action::EmptyBin => "Emptied",
+                        Action::HibernateOff => "Turned off",
+                        Action::StartupOff => "Disabled",
+                        Action::StartupOn => "Enabled",
+                    };
+                    let detail = match (&e.status, &e.to) {
+                        (Status::InProgress, _) => format!(
+                            "{}  Interrupted. The original is at {} or beside it, ending in .spaceshift-old",
+                            e.when, e.from.display()
+                        ),
+                        (_, Some(to)) => format!("{}  {} → {}", e.when, e.from.display(), to.display()),
+                        _ => format!("{}  {}", e.when, e.from.display()),
+                    };
+                    two_lines(ui, text, &format!("{what}: {}", e.title), &detail);
+                    cell(ui, size, Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(human(e.size));
+                    });
+                    cell(ui, button, Layout::right_to_left(Align::Center), |ui| {
+                        if e.can_undo() {
+                            if ui.button("Undo").clicked() {
+                                self.undoing = Some(e.clone());
+                            }
+                        } else if e.status == Status::Undone {
+                            ui.label(RichText::new("Undone").small().color(p.muted));
+                        }
+                    });
+                }
+            });
+        });
+    }
+}
+
+// ---- Duplicates --------------------------------------------------------------------------
+
+impl App {
+    fn dupes_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let running = lock(&self.dupes).running;
+        let mut scan = false;
+        Self::title(ui, "Duplicates", "Find extra copies of the same file. Nothing is removed until you confirm.", |ui| {
+            scan = ui.add_enabled(!running, egui::Button::new("Scan")).clicked();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Also scan");
+            ui.add(TextEdit::singleline(&mut self.dupe_extra).hint_text(r"Optional folder, for example D:\Photos").desired_width(360.0));
+        });
+        ui.add_space(8.0);
+        if scan {
+            self.start_dupes();
+        }
+        if running {
+            ui.label(RichText::new("Looking for duplicate files…").color(p.muted));
+            ui.spinner();
+            return;
+        }
+        if self.dupe_groups.is_empty() {
+            ui.label(RichText::new("No duplicate groups yet. Scan to look in your personal folders.").color(p.muted));
+            return;
+        }
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (gi, group) in self.dupe_groups.iter_mut().enumerate() {
+                card(ui, |ui| {
+                    ui.label(strong(format!("{} each, {} copies", human(group.size), group.files.len()), 14.0));
+                    for (fi, file) in group.files.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.radio(file.keep, "Keep").clicked() {
+                                for other in group.files.iter_mut() {
+                                    other.keep = false;
+                                    other.selected = false;
+                                }
+                                group.files[fi].keep = true;
+                            }
+                            ui.add_enabled(!file.keep, egui::Checkbox::new(&mut file.selected, "Recycle"));
+                            ui.add(Label::new(file.path.display().to_string()).truncate())
+                                .on_hover_text(file.path.display().to_string());
+                        });
+                    }
+                    let _ = gi;
+                });
+                ui.add_space(8.0);
+            }
+        });
+    }
+}
+
+// ---- Startup -----------------------------------------------------------------------------
+
+impl App {
+    fn startup_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        if !self.startup_loaded {
+            self.startup = startup::list();
+            self.startup_loaded = true;
+        }
+        let mut refresh = false;
+        Self::title(ui, "Startup", "Disable items you do not need. Windows and Microsoft entries are marked high risk.", |ui| {
+            refresh = ui.button("Refresh").clicked();
+        });
+        if refresh {
+            self.startup = startup::list();
+        }
+        if self.startup.is_empty() {
+            ui.label(RichText::new("No startup items found.").color(p.muted));
+            return;
+        }
+        let mut pending = None;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, item) in self.startup.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+                    let (rest, button) = rect.split_left_right_at_x(rect.right() - 100.0);
+                    let (text, risk) = rest.split_left_right_at_x(rest.right() - 90.0);
+                    let detail = format!("{}  {}", item.location, item.command);
+                    two_lines(ui, text, &item.name, &detail);
+                    cell(ui, risk, Layout::left_to_right(Align::Center), |ui| {
+                        let color = match item.risk {
+                            Risk::Low => p.muted,
+                            Risk::Medium => p.warn,
+                            Risk::High => p.danger,
+                        };
+                        ui.label(RichText::new(item.risk.label()).small().color(color))
+                            .on_hover_text(item.risk.advice());
+                    });
+                    cell(ui, button, Layout::right_to_left(Align::Center), |ui| {
+                        if item.enabled {
+                            if ui.button("Disable").clicked() {
+                                pending = Some((item.clone(), true));
+                            }
+                        } else if ui.button("Enable").clicked() {
+                            pending = Some((item.clone(), false));
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(choice) = pending {
+            self.startup_pending = Some(choice);
+        }
+    }
+}
+
+// ---- Settings ----------------------------------------------------------------------------
+
+impl App {
+    fn settings_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        Self::title(ui, "Settings", "Scheduled cleanup can only clear caches you opt in. It never deletes, moves, or empties the Recycle Bin.", |_| {});
+        let mut dirty = false;
+        card(ui, |ui| {
+            dirty |= ui.checkbox(&mut self.settings.dry_run, "Dry run: show what would happen, change nothing").changed();
+            dirty |= ui.checkbox(&mut self.settings.scheduled, "Run scheduled cache cleanup").changed();
+            dirty |= ui.checkbox(&mut self.settings.daily, "Once a day").changed();
+            dirty |= ui.checkbox(&mut self.settings.when_low, "When the selected drive has less than 15 GB free").changed();
+            ui.label(RichText::new(format!("Scheduled drive: {}:", self.settings.drive)).color(p.muted));
+            if ui.button(format!("Use {}:", self.source)).clicked() {
+                self.settings.drive = self.source;
+                dirty = true;
+            }
+        });
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.label(strong("Caches allowed in a scheduled run", 14.0));
+            let mut ids = schedule::default_ids();
+            for item in &self.items {
+                if item.section == Section::Browser && item.risk == Risk::Low && !ids.contains(&item.id) {
+                    ids.push(item.id.clone());
+                }
+            }
+            for id in ids {
+                let mut on = self.settings.cache_ids.iter().any(|c| c == &id);
+                if ui.checkbox(&mut on, &id).changed() {
+                    if on {
+                        self.settings.cache_ids.push(id);
+                    } else {
+                        self.settings.cache_ids.retain(|c| c != &id);
+                    }
+                    dirty = true;
+                }
+            }
+        });
+        if !self.settings.last_run.is_empty() {
+            ui.add_space(10.0);
+            ui.label(format!("Last scheduled run: {}  {}", self.settings.last_run, self.settings.last_result));
+        }
+        if dirty {
+            if let Err(e) = schedule::save(&self.settings).and_then(|_| schedule::apply_task(&self.settings)) {
+                self.notice = Some(e);
+            }
+        }
+    }
+}
+
+// ---- Dialogs -----------------------------------------------------------------------------
+
+fn dialog(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut Ui)) -> bool {
+    let frame = Frame::window(&ctx.style()).inner_margin(Margin::same(24));
+    Modal::new(Id::new(id))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(540.0);
+            add(ui)
+        })
+        .should_close()
+}
+
+fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.0);
+    let size = egui::vec2(ui.available_width(), 32.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+    add(&mut child);
+}
+
+impl App {
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        if self.pending.is_empty() || self.job_open {
+            return;
+        }
+        let items = self.pending.clone();
+        let of = |a: Action| items.iter().filter(move |i| i.action == a);
+        let sum = |a: Action| of(a).map(|i| i.size).sum::<u64>();
+        let moving = of(Action::Move).count() > 0;
+        let can_redirect = of(Action::Clean).any(|i| cache_variable(&i.id).is_some());
+        let can_link = of(Action::Move).any(|i| i.link);
+        let permanent = of(Action::Delete).chain(of(Action::EmptyBin)).count() > 0;
+        let only = |a: Action| items.iter().all(|i| i.action == a);
+        let (mut go, mut cancel) = (false, false);
+
+        let closed = dialog(ctx, "confirm", |ui| {
+            let p = palette(ui);
+            ui.label(strong("Review changes", 20.0));
+            if self.settings.dry_run {
+                ui.label(RichText::new("Dry run is on. Nothing will be changed.").color(p.warn));
+            }
+            ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (action, title, note) in [
+                    (Action::Clean, "Clear caches", ""),
+                    (Action::Move, "Move to another drive", ""),
+                    (Action::Recycle, "Send to the Recycle Bin", "The drive gets this space back when you empty the bin."),
+                    (Action::Delete, "Delete permanently", ""),
+                    (Action::EmptyBin, "Empty the Recycle Bin", ""),
+                    (Action::HibernateOff, "Turn off hibernation", ""),
+                ] {
+                    if of(action).count() == 0 {
+                        continue;
+                    }
+                    ui.add_space(6.0);
+                    let head = strong(format!("{title}: {}", human(sum(action))), 14.0);
+                    ui.label(if action == Action::Delete { head.color(p.danger) } else { head });
+                    if !note.is_empty() {
+                        ui.label(RichText::new(note).small().color(p.muted));
+                    }
+                    for i in of(action) {
+                        let warn = i.section == Section::Folder && !i.detail.is_empty();
+                        let text = format!("{}  {}", i.title, human(i.size));
+                        ui.add(Label::new(RichText::new(text).color(p.muted)).truncate())
+                            .on_hover_text(i.path.display().to_string());
+                        if warn {
+                            ui.label(RichText::new(&i.detail).small().color(p.warn));
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            if moving || can_redirect {
+                ui.horizontal(|ui| {
+                    ui.label("Move to");
+                    let shown = self.dest.map_or("No other drive".into(), |d| format!("{d}:"));
+                    ComboBox::from_id_salt("dest").width(200.0).selected_text(shown).show_ui(ui, |ui| {
+                        for d in self.drives.iter().filter(|d| d.letter != self.source) {
+                            let text = format!("{}:  {} free", d.letter, human(d.free));
+                            ui.selectable_value(&mut self.dest, Some(d.letter), text);
+                        }
+                    });
+                });
+            }
+            if can_link {
+                ui.checkbox(&mut self.link, "Leave a link at the old location").on_hover_text(
+                    "Uses no real space on the original drive. Shortcuts and tools that remember the old path keep working, and anything saved there lands on the new drive.",
+                );
+            }
+            if can_redirect && self.dest.is_some() {
+                ui.checkbox(&mut self.redirect_caches, "Keep these caches on the other drive from now on");
+            }
+            if permanent {
+                ui.checkbox(&mut self.acknowledged, "I understand this can't be undone");
+            }
+            buttons(ui, |ui| {
+                let ready = (!permanent || self.acknowledged) && (!moving || self.dest.is_some());
+                go = if only(Action::Delete) {
+                    theme::danger(ui, ready, "Delete permanently").clicked()
+                } else {
+                    let text = if only(Action::Move) {
+                        "Move"
+                    } else if only(Action::Recycle) {
+                        "Send to Recycle Bin"
+                    } else if only(Action::Clean) {
+                        "Clear caches"
+                    } else {
+                        "Apply changes"
+                    };
+                    theme::primary(ui, ready, text).clicked()
+                };
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            self.launch_job();
+        } else if cancel || closed {
+            self.pending.clear();
+        }
+    }
+
+    fn uninstall_dialog(&mut self, ctx: &egui::Context) {
+        let Some(app) = self.removing.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "uninstall", |ui| {
+            ui.label(strong(format!("Uninstall {}?", app.name), 20.0));
+            ui.label("Its own uninstaller will open. Refresh this list when it finishes.");
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, "Open uninstaller").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            if let Err(e) = apps::uninstall(&app) {
+                self.notice = Some(e);
+            }
+        }
+        if go || cancel || closed {
+            self.removing = None;
+        }
+    }
+
+    fn undo_dialog(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.undoing.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "undo", |ui| {
+            ui.label(strong(format!("Undo {}?", e.title), 20.0));
+            if e.action == Action::Move {
+                ui.label(format!("This moves {} back to its original location and restores the settings that were changed.", human(e.size)));
+                ui.label("Close programs that use it first.");
+            } else if e.action == Action::StartupOff {
+                ui.label("This turns the startup item back on.");
+            } else {
+                ui.label("New cache files will go to their original location again. Cleared files are not restored.");
+            }
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, "Undo").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            self.open_job();
+            let job = self.job.clone();
+            thread::spawn(move || run_undo(job, e));
+        }
+        if go || cancel || closed {
+            self.undoing = None;
+        }
+    }
+
+    fn job_dialog(&mut self, ctx: &egui::Context) {
+        if !self.job_open {
+            return;
+        }
+        let job = lock(&self.job).clone();
+        let mut close = false;
+        dialog(ctx, "job", |ui| {
+            let p = palette(ui);
+            if job.running {
+                ui.label(strong("Working", 20.0));
+                ui.add(Label::new(RichText::new(&job.current).color(p.muted)).truncate());
+                bar(ui, ui.available_width(), 6.0, job.done as f32 / job.total.max(1) as f32, p.accent);
+            } else {
+                let t = &job.totals;
+                ui.label(strong(if t.errors > 0 { "Finished with problems" } else { "Finished" }, 20.0));
+                if t.freed > 0 {
+                    ui.label(format!("{} freed on {}:", human(t.freed), self.source));
+                }
+                if t.recycled > 0 {
+                    ui.label(format!("{} in the Recycle Bin. Empty it to get the space back.", human(t.recycled)));
+                }
+                if t.skipped > 0 {
+                    ui.label(RichText::new(format!("{} files in use were left alone.", t.skipped)).color(p.muted));
+                }
+            }
+            if !job.log.is_empty() {
+                ui.separator();
+                ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for line in &job.log {
+                        let color = match line.level {
+                            Level::Error => p.danger,
+                            Level::Warn => p.warn,
+                            Level::Ok => p.text,
+                            Level::Info => p.muted,
+                        };
+                        ui.label(RichText::new(&line.message).color(color));
+                    }
+                });
+            }
+            buttons(ui, |ui| {
+                if job.running {
+                    let text = if job.cancel { "Cancelling…" } else { "Cancel" };
+                    if ui.add_enabled(!job.cancel, egui::Button::new(text)).clicked() {
+                        lock(&self.job).cancel = true;
+                    }
+                } else {
+                    close = theme::primary(ui, true, "Close").clicked();
+                }
+            });
+        });
+        if close {
+            self.job_open = false;
+        }
+    }
+
+    fn startup_dialog(&mut self, ctx: &egui::Context) {
+        let Some((item, disable)) = self.startup_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "startup", |ui| {
+            let verb = if disable { "Disable" } else { "Enable" };
+            ui.label(strong(format!("{verb} {}?", item.name), 20.0));
+            ui.label(&item.command);
+            if item.risk == Risk::High {
+                ui.label("This looks like a Windows or Microsoft item. Disable it only if you know you do not need it.");
+            }
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, verb).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            let result = if disable { startup::disable(&item) } else { startup::enable(&item) };
+            if let Err(e) = result {
+                self.notice = Some(e);
+            }
+            self.startup_loaded = false;
+            self.history = history::load();
+        }
+        if go || cancel || closed {
+            self.startup_pending = None;
+        }
+    }
+
+    fn notice_dialog(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.notice.clone() else { return };
+        let mut close = false;
+        let closed = dialog(ctx, "notice", |ui| {
+            ui.label(strong("That didn't work", 20.0));
+            ui.label(text);
+            buttons(ui, |ui| close = theme::primary(ui, true, "Close").clicked());
+        });
+        if close || closed {
+            self.notice = None;
+        }
+    }
+}
