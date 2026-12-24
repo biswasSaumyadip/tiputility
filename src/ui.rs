@@ -975,19 +975,25 @@ impl App {
             for (gi, group) in self.dupe_groups.iter_mut().enumerate() {
                 card(ui, |ui| {
                     ui.label(strong(format!("{} each, {} copies", human(group.size), group.files.len()), 14.0));
-                    for (fi, file) in group.files.iter_mut().enumerate() {
+                    let mut keep_pick = None;
+                    for fi in 0..group.files.len() {
+                        let keep = group.files[fi].keep;
+                        let path = group.files[fi].path.display().to_string();
                         ui.horizontal(|ui| {
-                            if ui.radio(file.keep, "Keep").clicked() {
-                                for other in group.files.iter_mut() {
-                                    other.keep = false;
-                                    other.selected = false;
-                                }
-                                group.files[fi].keep = true;
+                            if ui.radio(keep, "Keep").clicked() {
+                                keep_pick = Some(fi);
                             }
-                            ui.add_enabled(!file.keep, egui::Checkbox::new(&mut file.selected, "Recycle"));
-                            ui.add(Label::new(file.path.display().to_string()).truncate())
-                                .on_hover_text(file.path.display().to_string());
+                            ui.add_enabled(!keep, egui::Checkbox::new(&mut group.files[fi].selected, "Recycle"));
+                            ui.add(Label::new(path.clone()).truncate()).on_hover_text(path);
                         });
+                    }
+                    if let Some(fi) = keep_pick {
+                        for (i, file) in group.files.iter_mut().enumerate() {
+                            file.keep = i == fi;
+                            if file.keep {
+                                file.selected = false;
+                            }
+                        }
                     }
                     let _ = gi;
                 });
@@ -1028,7 +1034,8 @@ impl App {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
                     let (rest, button) = rect.split_left_right_at_x(rect.right() - 100.0);
                     let (text, risk) = rest.split_left_right_at_x(rest.right() - 90.0);
-                    let detail = format!("{}  {}", item.location, item.command);
+                    let missing = if item.exists { "" } else { "  · target missing" };
+                    let detail = format!("{}  {}{missing}", item.location, item.command);
                     two_lines(ui, text, &item.name, &detail);
                     cell(ui, risk, Layout::left_to_right(Align::Center), |ui| {
                         let color = match item.risk {

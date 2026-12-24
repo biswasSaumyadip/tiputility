@@ -159,8 +159,8 @@ fn folders() -> Vec<Suggestion> {
 fn measure(s: &Suggestion) -> u64 {
     match s.prefix {
         Some(prefix) => prefix_size(&s.path, prefix),
-                None if s.path.is_file() => s.path.metadata().map(|m| m.len()).unwrap_or(0),
-                None => folder_size(&s.path, age_cutoff(s.min_age_hours)),
+        None if s.path.is_file() => s.path.metadata().map(|m| m.len()).unwrap_or(0),
+        None => folder_size(&s.path, age_cutoff(s.min_age_hours)),
     }
 }
 
