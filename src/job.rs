@@ -280,11 +280,20 @@ fn freed(rep: &Reporter, item: &Suggestion, r: Removed) {
     if r.failed == 0 {
         rep.log(Level::Ok, format!("{}: freed {size}", item.title));
     } else {
+        remember_skip(rep, &item.path);
         rep.log(
             Level::Warn,
             format!("{}: freed {size}, {} in use or locked and left in place", item.title, r.failed),
         );
     }
+}
+
+fn remember_skip(rep: &Reporter, path: &Path) {
+    rep.update(|j| {
+        if j.skipped_paths.len() < 20 && !j.skipped_paths.iter().any(|p| p == path) {
+            j.skipped_paths.push(path.to_path_buf());
+        }
+    });
 }
 
 fn recycle_item(rep: &Reporter, item: &Suggestion) -> Result<(), String> {
@@ -320,6 +329,9 @@ fn recycle_item(rep: &Reporter, item: &Suggestion) -> Result<(), String> {
         j.totals.recycled += size;
         j.totals.skipped += failed as u64;
     });
+    if failed > 0 {
+        remember_skip(rep, &item.path);
+    }
     let level = if failed == 0 { Level::Ok } else { Level::Warn };
     rep.log(level, format!("{}: {} sent to the Recycle Bin", item.title, human(size)));
     record(rep, entry(item, size));

@@ -18,6 +18,7 @@ use crate::services::{self, ServiceItem, ServiceState};
 use crate::explorer::{self, IndexState};
 use crate::history::{self, Entry, Status};
 use crate::job::{run_job, run_undo, Confirm, Options};
+use crate::locks::{self, LockHolder, LockState};
 use crate::model::{human, lock, Action, DriveInfo, JobState, Level, Risk, ScanState, Section, Suggestion};
 use crate::retarget::cache_variable;
 use crate::scan::{file_item, folder_item, run_scan};
@@ -38,6 +39,7 @@ pub enum Page {
     Startup,
     Recover,
     Watch,
+    Locks,
     PrivacyBrowser,
     PrivacyTraces,
     Services,
@@ -46,7 +48,7 @@ pub enum Page {
     Settings,
 }
 
-const PAGES: [(Page, &str); 14] = [
+const PAGES: [(Page, &str); 15] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
@@ -55,6 +57,7 @@ const PAGES: [(Page, &str); 14] = [
     (Page::Startup, "Startup"),
     (Page::Recover, "Recover"),
     (Page::Watch, "Watch"),
+    (Page::Locks, "Locks"),
     (Page::PrivacyBrowser, "Browser privacy"),
     (Page::PrivacyTraces, "Traces"),
     (Page::Services, "Services"),
@@ -78,6 +81,7 @@ const NAV: [NavGroup; 6] = [
             (Page::Dupes, "Duplicates"),
             (Page::Explore, "Space explorer"),
             (Page::Watch, "Watch"),
+            (Page::Locks, "Locks"),
         ],
     },
     NavGroup { label: "", pages: &[(Page::Apps, "Installed apps")] },
@@ -118,6 +122,7 @@ impl Page {
             Self::Startup => '\u{E7E8}',
             Self::Recover => '\u{E777}',
             Self::Watch => '\u{E890}',
+            Self::Locks => '\u{E72E}',
             Self::PrivacyBrowser => '\u{E774}',
             Self::PrivacyTraces => '\u{E81C}',
             Self::Services => '\u{E90F}',
@@ -210,6 +215,13 @@ pub struct App {
     service_search: String,
     power_plans: Vec<PowerPlan>,
     icons: HashMap<String, Option<TextureHandle>>,
+    lock_path: String,
+    lock_holders: Vec<LockHolder>,
+    lock_scan: Arc<Mutex<LockState>>,
+    lock_gen: u64,
+    lock_truncated: bool,
+    lock_error: Option<String>,
+    lock_pending: Option<LockHolder>,
 }
 
 impl App {
@@ -284,6 +296,13 @@ impl App {
             service_search: String::new(),
             power_plans: Vec::new(),
             icons: HashMap::new(),
+            lock_path: String::new(),
+            lock_holders: Vec::new(),
+            lock_scan: Default::default(),
+            lock_gen: 0,
+            lock_truncated: false,
+            lock_error: None,
+            lock_pending: None,
         };
         let mut app = app;
         app.exclude_text = app.settings.excludes.join("\n");
@@ -424,6 +443,33 @@ impl App {
         self.start_scan();
     }
 
+    fn start_lock_scan(&mut self) {
+        let path = PathBuf::from(self.lock_path.trim());
+        if path.as_os_str().is_empty() {
+            self.lock_holders.clear();
+            self.lock_error = Some("Enter a file or folder path.".into());
+            return;
+        }
+        self.lock_gen += 1;
+        let generation = self.lock_gen;
+        self.lock_holders.clear();
+        self.lock_error = None;
+        self.lock_truncated = false;
+        *lock(&self.lock_scan) = LockState {
+            running: true,
+            generation,
+            ..Default::default()
+        };
+        let state = self.lock_scan.clone();
+        thread::spawn(move || locks::run_scan(state, path, generation));
+    }
+
+    fn open_locks(&mut self, path: PathBuf) {
+        self.lock_path = path.display().to_string();
+        self.page = Page::Locks;
+        self.start_lock_scan();
+    }
+
     fn start_apps(&self) {
         let mut s = lock(&self.apps);
         if !s.running {
@@ -556,6 +602,24 @@ impl App {
                 }
             }
         }
+        {
+            let mut locks = lock(&self.lock_scan);
+            if locks.generation == self.lock_gen {
+                if let Some(found) = locks.result.take() {
+                    self.lock_truncated = locks.truncated;
+                    match found {
+                        Ok(holders) => {
+                            self.lock_holders = holders;
+                            self.lock_error = None;
+                        }
+                        Err(e) => {
+                            self.lock_holders.clear();
+                            self.lock_error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
         let running = lock(&self.job).running;
         if self.job_was_running && !running {
             self.drives = list_drives();
@@ -572,6 +636,7 @@ impl App {
             self.privacy_for = None;
             self.service_loaded = false;
             self.power_plans.clear();
+            self.lock_holders.clear();
         }
         if self.settings.tray_warn && self.last_space_check.elapsed() > Duration::from_secs(30) {
             self.last_space_check = std::time::Instant::now();
@@ -597,7 +662,8 @@ impl App {
             || lock(&self.leftover_scan).running
             || lock(&self.startup_scan).running
             || lock(&self.privacy_scan).running
-            || lock(&self.service_scan).running;
+            || lock(&self.service_scan).running
+            || lock(&self.lock_scan).running;
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -630,6 +696,7 @@ impl eframe::App for App {
                 Page::Startup => self.startup_page(ui),
                 Page::Recover => self.recover_page(ui),
                 Page::Watch => self.watch_page(ui),
+                Page::Locks => self.locks_page(ui),
                 Page::PrivacyBrowser => self.privacy_page(ui, false),
                 Page::PrivacyTraces => self.privacy_page(ui, true),
                 Page::Services => self.services_page(ui),
@@ -643,6 +710,7 @@ impl eframe::App for App {
         self.startup_dialog(ctx);
         self.service_dialog(ctx);
         self.repair_dialog(ctx);
+        self.lock_dialog(ctx);
         self.job_dialog(ctx);
         self.notice_dialog(ctx);
     }
@@ -1136,6 +1204,7 @@ impl App {
         ui.add_space(4.0);
 
         let mut act: Option<(explorer::Row, Action)> = None;
+        let mut lock_pick: Option<PathBuf> = None;
         let can_move = self.drives.iter().any(|d| d.letter != self.source);
         ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 40.0, self.rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1165,6 +1234,10 @@ impl App {
                             let _ = shell_open("open", "explorer.exe", &format!("/select,\"{}\"", row.path.display()));
                             ui.close_menu();
                         }
+                        if ui.button("Who is using this?").clicked() {
+                            lock_pick = Some(row.path.clone());
+                            ui.close_menu();
+                        }
                         if can_modify(&row.path) {
                             for a in [Action::Move, Action::Recycle, Action::Delete] {
                                 if a == Action::Move && !can_move {
@@ -1191,6 +1264,9 @@ impl App {
         }
         if let Some(dir) = go {
             self.dir = dir;
+        }
+        if let Some(path) = lock_pick {
+            self.open_locks(path);
         }
     }
 }
@@ -2111,6 +2187,14 @@ impl App {
                 }
                 if t.skipped > 0 {
                     ui.label(RichText::new(format!("{} files in use were left alone.", t.skipped)).color(p.muted));
+                    if ui.button("Find locking apps").clicked() {
+                        if let Some(path) = job.skipped_paths.first().cloned() {
+                            self.open_locks(path);
+                        } else {
+                            self.page = Page::Locks;
+                        }
+                        close = true;
+                    }
                 }
             }
             if !job.log.is_empty() {
@@ -2141,6 +2225,103 @@ impl App {
         });
         if close {
             self.job_open = false;
+        }
+    }
+
+    fn locks_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let running = lock(&self.lock_scan).running;
+        let mut check = false;
+        Self::title(ui, "Locks", "See which app has a file open. Closing an app needs a confirm.", |ui| {
+            check = ui.add_enabled(!running, egui::Button::new("Check")).clicked();
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.lock_path)
+                    .hint_text(r"C:\Users\...\file.txt")
+                    .desired_width(ui.available_width() - 8.0)
+                    .margin(Margin::symmetric(8, 6)),
+            );
+        });
+        ui.label(
+            RichText::new("Shows apps that have files open. A folder used only as a working directory may not appear.")
+                .small()
+                .color(p.muted),
+        );
+        if check {
+            self.start_lock_scan();
+        }
+        if running {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Checking which apps have this open").color(p.muted));
+            });
+            return;
+        }
+        if let Some(error) = &self.lock_error {
+            ui.add_space(8.0);
+            ui.label(RichText::new(error).color(p.danger));
+            return;
+        }
+        if self.lock_path.trim().is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        if self.lock_holders.is_empty() {
+            ui.label("No app is holding this open.");
+            return;
+        }
+        if self.lock_truncated {
+            ui.label(RichText::new("Checked the first 300 files in that folder.").small().color(p.muted));
+        }
+        let mut pending = None;
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, holder) in self.lock_holders.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+                let (rest, button) = rect.split_left_right_at_x(rect.right() - 100.0);
+                two_lines(ui, rest, &holder.name, &format!("{}  PID {}", holder.kind, holder.pid));
+                cell(ui, button, Layout::right_to_left(Align::Center), |ui| {
+                    if holder.critical {
+                        ui.label(RichText::new("Protected").small().color(p.muted))
+                            .on_hover_text("Windows, Explorer, and DiskWise stay protected.");
+                    } else if ui.button("Close").clicked() {
+                        pending = Some(holder.clone());
+                    }
+                });
+            }
+        });
+        if let Some(holder) = pending {
+            self.lock_pending = Some(holder);
+        }
+    }
+
+    fn lock_dialog(&mut self, ctx: &egui::Context) {
+        let Some(holder) = self.lock_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "lock", |ui| {
+            ui.label(strong(format!("Close {}?", holder.name), 20.0));
+            if !holder.path.is_empty() {
+                ui.label(RichText::new(&holder.path).small());
+            }
+            ui.label("Unsaved work in that app can be lost. DiskWise will ask it to close, then force it only if it stays open.");
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, "Close app").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            if let Err(e) = locks::close_holder(&holder) {
+                self.notice = Some(e);
+            }
+            self.start_lock_scan();
+        }
+        if go || cancel || closed {
+            self.lock_pending = None;
         }
     }
 

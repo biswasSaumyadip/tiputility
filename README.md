@@ -19,6 +19,7 @@ Double-click `run.bat`, or:
 - **Installed apps** — sort by size, see each app's own icon, and open its uninstaller.
 - **Recover** — Windows leftovers, old installers, empty folders, file types, WinSxS cleanup, and WSL/Docker compact.
 - **Watch** — folders that grew, leftover install folders, and interrupted moves.
+- **Locks** — see which app has a file open. Close that app only after you confirm.
 - **Browser privacy** — cookies, history, and sessions. Passwords and bookmarks stay.
 - **Traces** — recent files, jump lists, clipboard, and activity history.
 - **Startup** — disable or enable items that launch with Windows. History can undo a disable.

@@ -150,6 +150,7 @@ pub struct JobState {
     pub current: String,
     pub log: Vec<LogLine>,
     pub totals: Totals,
+    pub skipped_paths: Vec<std::path::PathBuf>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -8,6 +8,7 @@ mod explorer;
 mod history;
 mod icon;
 mod job;
+mod locks;
 mod model;
 mod compact;
 mod perf;
