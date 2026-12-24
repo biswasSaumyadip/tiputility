@@ -144,6 +144,7 @@ pub struct App {
     page: Page,
     admin: bool,
     drives: Vec<DriveInfo>,
+    disk_health: Vec<crate::smart::DiskHealth>,
     source: char,
     dest: Option<char>,
     scan_gen: u64,
@@ -247,7 +248,8 @@ impl App {
         let app = Self {
             page,
             admin: is_admin(),
-            drives,
+            drives: drives.clone(),
+            disk_health: drives.iter().map(|d| crate::smart::health(d.letter)).collect(),
             source,
             dest,
             scan_gen: 0,
@@ -720,6 +722,7 @@ impl App {
             self.rows_for = None;
             self.items.clear();
             self.drives = list_drives();
+            self.disk_health = self.drives.iter().map(|d| crate::smart::health(d.letter)).collect();
             self.start_scan();
             self.startup_loaded = false;
             self.interrupted = crate::repair::list();
@@ -991,6 +994,7 @@ impl App {
             },
         );
         if rescan {
+            self.disk_health = self.drives.iter().map(|d| crate::smart::health(d.letter)).collect();
             self.start_scan();
         }
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1020,6 +1024,10 @@ impl App {
                             }
                         });
                     });
+                    if let Some(health) = self.disk_health.iter().find(|h| h.letter == d.letter) {
+                        let color = if health.predict_failure == Some(true) { p.danger } else { p.muted };
+                        ui.label(RichText::new(format!("{} · {}", health.name, health.detail)).small().color(color));
+                    }
                 });
             }
             if let Some(letter) = picked {

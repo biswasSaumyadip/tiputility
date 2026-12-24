@@ -12,7 +12,7 @@ Double-click `run.bat`, or:
 
 ## Pages
 
-- **Overview** — free space on each drive. Pick a drive from the sidebar icons, or use **Manage this drive**. Hover a drive icon to see its name.
+- **Overview** — free space on each drive, plus a read-only disk health check with the drive name, temperature, and wear when Windows reports them. Pick a drive from the sidebar icons, or use **Manage this drive**. Hover a drive icon to see its name.
 - **Clean up** — caches, browser leftovers, folders, large files, and Windows items. Each row can be cleaned, moved, recycled, or deleted.
 - **Duplicates** — extra copies of the same personal file. Recycle extras after you choose which copy to keep.
 - **Space explorer** — every folder on the selected drive, largest first, with a treemap of the current folder. Administrator rights use a fast NTFS scan. Search finds files and folders by name.

@@ -20,6 +20,7 @@ mod repair;
 mod retarget;
 mod scan;
 mod schedule;
+mod smart;
 mod search;
 mod services;
 mod startup;
