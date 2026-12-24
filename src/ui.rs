@@ -1209,12 +1209,12 @@ fn item_row(ui: &mut Ui, item: &mut Suggestion, can_move: bool) {
 impl App {
     fn explore(&mut self, ui: &mut Ui) {
         let p = palette(ui);
-        let (running, bytes, unreadable, sizes) = {
+        let (running, bytes, unreadable, sizes, fast) = {
             let s = lock(&self.index);
-            (s.running, s.bytes, s.unreadable, s.sizes.clone())
+            (s.running, s.bytes, s.unreadable, s.sizes.clone(), s.fast)
         };
         let mut refresh = false;
-        Self::title(ui, "Space explorer", &format!("Folders on {}:, largest first.", self.source), |ui| {
+        Self::title(ui, "Space explorer", &format!("Folders on {}:, largest first. The map shows what fills this folder.", self.source), |ui| {
             refresh = ui.add_enabled(!running, egui::Button::new("Refresh")).clicked();
         });
         if refresh || (!running && sizes.is_none()) {
@@ -1251,16 +1251,25 @@ impl App {
         });
         let total = sizes.get(&self.dir).copied().unwrap_or(0);
         let mut note = format!("{} in this folder", human(total));
+        if fast {
+            note += ". Read from the NTFS file table";
+        } else if !self.admin {
+            note += ". Restart as administrator for the fast NTFS scan";
+        }
         if unreadable > 0 && !self.admin {
             note += &format!(". {unreadable} folders on {}: could not be read without administrator rights", self.source);
         }
         ui.label(RichText::new(note).small().color(p.muted));
         ui.add_space(4.0);
+        if let Some(picked) = treemap(ui, &self.rows, total) {
+            go = Some(picked);
+        }
+        ui.add_space(8.0);
 
         let mut act: Option<(explorer::Row, Action)> = None;
         let mut lock_pick: Option<PathBuf> = None;
         let can_move = self.drives.iter().any(|d| d.letter != self.source);
-        ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 40.0, self.rows.len(), |ui, range| {
+        ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 48.0, self.rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row in &self.rows[range] {
                 let width = ui.available_width() - 12.0;
@@ -1322,6 +1331,79 @@ impl App {
         if let Some(path) = lock_pick {
             self.open_locks(path);
         }
+    }
+}
+
+fn treemap(ui: &mut Ui, rows: &[explorer::Row], total: u64) -> Option<PathBuf> {
+    let items: Vec<&explorer::Row> = rows.iter().filter(|r| r.size > 0).take(36).collect();
+    if items.is_empty() || total == 0 {
+        return None;
+    }
+    let p = palette(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 168.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(6), p.card);
+    let mut tiles = Vec::new();
+    split_treemap(&items, rect.shrink(2.0), &mut tiles);
+    let mut picked = None;
+    for (i, (row, tile)) in tiles.into_iter().enumerate() {
+        let shade = 30 + ((i * 19) % 90) as u8;
+        let fill = egui::Color32::from_rgb(
+            p.accent.r().saturating_sub(shade / 4),
+            p.accent.g().saturating_add(shade / 5),
+            p.accent.b(),
+        );
+        ui.painter().rect_filled(tile.shrink(1.0), CornerRadius::same(3), fill);
+        if tile.width() > 48.0 && tile.height() > 18.0 {
+            ui.painter().text(
+                tile.left_top() + egui::vec2(6.0, 4.0),
+                egui::Align2::LEFT_TOP,
+                &row.name,
+                egui::FontId::proportional(12.0),
+                p.on_accent,
+            );
+        }
+        let response = ui.interact(tile, Id::new(("treemap", &row.path)), Sense::click());
+        let response = response.on_hover_text(format!("{}  {}", row.name, human(row.size)));
+        if response.clicked() && row.is_dir {
+            picked = Some(row.path.clone());
+        }
+    }
+    picked
+}
+
+fn split_treemap<'a>(items: &[&'a explorer::Row], rect: egui::Rect, out: &mut Vec<(&'a explorer::Row, egui::Rect)>) {
+    if items.is_empty() || rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    if items.len() == 1 {
+        out.push((items[0], rect));
+        return;
+    }
+    let total: u64 = items.iter().map(|r| r.size).sum::<u64>().max(1);
+    let mut acc = 0u64;
+    let mut cut = 1;
+    for (i, row) in items.iter().enumerate() {
+        acc += row.size;
+        cut = i + 1;
+        if acc * 2 >= total {
+            break;
+        }
+    }
+    cut = cut.clamp(1, items.len() - 1);
+    let left_size: u64 = items[..cut].iter().map(|r| r.size).sum();
+    let share = left_size as f32 / total as f32;
+    if rect.width() >= rect.height() {
+        let w = (rect.width() * share).clamp(1.0, rect.width() - 1.0);
+        let left = egui::Rect::from_min_size(rect.min, egui::vec2(w, rect.height()));
+        let right = egui::Rect::from_min_max(egui::pos2(rect.left() + w, rect.top()), rect.max);
+        split_treemap(&items[..cut], left, out);
+        split_treemap(&items[cut..], right, out);
+    } else {
+        let h = (rect.height() * share).clamp(1.0, rect.height() - 1.0);
+        let top = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), h));
+        let bottom = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + h), rect.max);
+        split_treemap(&items[..cut], top, out);
+        split_treemap(&items[cut..], bottom, out);
     }
 }
 

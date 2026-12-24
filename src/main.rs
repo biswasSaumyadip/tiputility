@@ -11,6 +11,7 @@ mod job;
 mod locks;
 mod model;
 mod compact;
+mod ntfs;
 mod perf;
 mod privacy;
 mod recover;

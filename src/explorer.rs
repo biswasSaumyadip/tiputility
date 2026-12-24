@@ -1,13 +1,19 @@
 //! Sizes every folder on a drive once, so drilling down is instant.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Storage::FileSystem::{
+    FindClose, FindFirstFileExW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+    FindExInfoBasic, FindExSearchNameMatch, WIN32_FIND_DATAW,
+};
+
 use crate::model::lock;
-use crate::winutil::is_cloud_only;
+use crate::winutil::{drive_of, wide};
 
 pub type Sizes = HashMap<PathBuf, u64>;
 
@@ -18,6 +24,7 @@ pub struct IndexState {
     pub bytes: u64,
     pub unreadable: u64,
     pub sizes: Option<Arc<Sizes>>,
+    pub fast: bool,
 }
 
 #[derive(Default)]
@@ -28,16 +35,33 @@ struct Queue {
 }
 
 pub fn run_index(state: Arc<Mutex<IndexState>>, root: PathBuf, generation: u64) {
-    let sizes = build(&root, &|bytes, unreadable| {
-        let mut s = lock(&state);
-        if s.generation == generation {
-            s.bytes += bytes;
-            s.unreadable += unreadable;
-        }
+    let letter = drive_of(&root);
+    let fast = letter.and_then(|letter| {
+        crate::ntfs::scan(letter, &|bytes| {
+            let mut s = lock(&state);
+            if s.generation == generation {
+                s.bytes = bytes;
+            }
+        })
     });
+    let (sizes, fast) = if let Some(sizes) = fast {
+        (sizes, true)
+    } else {
+        (
+            build(&root, &|bytes, unreadable| {
+                let mut s = lock(&state);
+                if s.generation == generation {
+                    s.bytes += bytes;
+                    s.unreadable += unreadable;
+                }
+            }),
+            false,
+        )
+    };
     let mut s = lock(&state);
     if s.generation == generation {
         s.sizes = Some(Arc::new(sizes));
+        s.fast = fast;
         s.running = false;
     }
 }
@@ -62,17 +86,13 @@ fn build(root: &Path, progress: &(dyn Fn(u64, u64) + Sync)) -> Sizes {
                         let mut bytes = 0;
                         let mut subdirs = Vec::new();
                         let mut unreadable = 0;
-                        match fs::read_dir(&dir) {
-                            Ok(rd) => {
-                                for e in rd.flatten() {
-                                    let Ok(meta) = e.metadata() else { continue };
-                                    if meta.file_type().is_symlink() {
-                                        continue;
-                                    }
-                                    if meta.is_dir() {
-                                        subdirs.push(e.path());
-                                    } else if !is_cloud_only(&meta) {
-                                        bytes += meta.len();
+                        match list_dir(&dir) {
+                            Ok(entries) => {
+                                for (path, is_dir, size, cloud) in entries {
+                                    if is_dir {
+                                        subdirs.push(path);
+                                    } else if !cloud {
+                                        bytes += size;
                                     }
                                 }
                             }
@@ -116,32 +136,79 @@ pub struct Row {
 }
 
 pub fn list(dir: &Path, sizes: &Sizes) -> Vec<Row> {
-    let mut rows: Vec<Row> = fs::read_dir(dir)
+    let mut rows: Vec<Row> = list_dir(dir)
         .into_iter()
         .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if meta.file_type().is_symlink() {
-                return None;
-            }
-            let path = e.path();
-            let size = match meta.is_dir() {
-                true => sizes.get(&path).copied().unwrap_or(0),
-                false if is_cloud_only(&meta) => 0,
-                false => meta.len(),
+        .map(|(path, is_dir, size, cloud)| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let size = if is_dir {
+                sizes.get(&path).copied().unwrap_or(0)
+            } else if cloud {
+                0
+            } else {
+                size
             };
-            let name = e.file_name().to_string_lossy().into_owned();
-            Some(Row { name, path, is_dir: meta.is_dir(), size })
+            Row { name, path, is_dir, size }
         })
         .collect();
     rows.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
     rows
 }
 
+fn list_dir(dir: &Path) -> std::io::Result<Vec<(PathBuf, bool, u64, bool)>> {
+    let pattern = wide(dir.join("*"));
+    let mut data = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    loop {
+        if let Some(entry) = from_find(dir, &data) {
+            out.push(entry);
+        }
+        let more = unsafe { FindNextFileW(handle, &mut data) };
+        if more == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(handle) };
+    Ok(out)
+}
+
+fn from_find(dir: &Path, data: &WIN32_FIND_DATAW) -> Option<(PathBuf, bool, u64, bool)> {
+    let name = wchar_name(&data.cFileName);
+    if name == "." || name == ".." {
+        return None;
+    }
+    let attr = data.dwFileAttributes;
+    if attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let size = ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64;
+    let cloud = attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE) != 0;
+    Some((dir.join(name), is_dir, size, cloud))
+}
+
+fn wchar_name(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn totals_roll_up() {
