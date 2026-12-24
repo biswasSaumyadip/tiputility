@@ -114,6 +114,8 @@ pub struct App {
     recover_kind: crate::recover::FileKind,
     watch_growth: Vec<crate::watch::Growth>,
     watch_leftovers: Vec<Suggestion>,
+    leftover_scan: Arc<Mutex<crate::watch::LeftoverState>>,
+    leftover_gen: u64,
     watch_loaded: bool,
     interrupted: Vec<crate::repair::Interrupted>,
     repair_pending: Option<(crate::repair::Interrupted, bool)>,
@@ -170,6 +172,8 @@ impl App {
             recover_kind: crate::recover::FileKind::Video,
             watch_growth: Vec::new(),
             watch_leftovers: Vec::new(),
+            leftover_scan: Default::default(),
+            leftover_gen: 0,
             watch_loaded: false,
             interrupted: crate::repair::list(),
             repair_pending: None,
@@ -225,6 +229,20 @@ impl App {
         };
         let state = self.recover_scan.clone();
         thread::spawn(move || crate::recover::run_scan(state, drive, days, kind, excludes, generation));
+    }
+
+    fn start_leftovers(&mut self) {
+        self.leftover_gen += 1;
+        let generation = self.leftover_gen;
+        *lock(&self.leftover_scan) = crate::watch::LeftoverState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            leftovers: None,
+            interrupted: None,
+        };
+        let state = self.leftover_scan.clone();
+        thread::spawn(move || crate::watch::run_leftovers(state, generation));
     }
 
     fn start_index(&mut self) {
@@ -335,6 +353,18 @@ impl App {
                 }
             }
         }
+        {
+            let mut leftovers = lock(&self.leftover_scan);
+            if leftovers.generation == self.leftover_gen {
+                if let Some(found) = leftovers.leftovers.take() {
+                    self.watch_leftovers = found;
+                    self.watch_loaded = true;
+                }
+                if let Some(found) = leftovers.interrupted.take() {
+                    self.interrupted = found;
+                }
+            }
+        }
         let running = lock(&self.job).running;
         if self.job_was_running && !running {
             self.drives = list_drives();
@@ -368,7 +398,8 @@ impl App {
             || lock(&self.index).running
             || lock(&self.apps).running
             || lock(&self.dupes).running
-            || lock(&self.recover_scan).running;
+            || lock(&self.recover_scan).running
+            || lock(&self.leftover_scan).running;
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1276,14 +1307,29 @@ impl App {
 impl App {
     fn watch_page(&mut self, ui: &mut Ui) {
         let p = palette(ui);
+        let scanning = lock(&self.leftover_scan).running;
         let mut refresh = false;
         Self::title(ui, "Watch", "Folders that grew, leftover install folders, and interrupted moves.", |ui| {
-            refresh = ui.button("Refresh leftovers").clicked();
+            refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh leftovers")).clicked();
         });
-        if refresh || !self.watch_loaded {
-            self.watch_leftovers = crate::watch::uninstall_leftovers();
-            self.interrupted = crate::repair::list();
-            self.watch_loaded = true;
+        if !scanning && (refresh || !self.watch_loaded) {
+            self.start_leftovers();
+        }
+        let scanning = scanning || lock(&self.leftover_scan).running;
+        if scanning {
+            let stage = lock(&self.leftover_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+        } else if self.watch_loaded {
+            let n = self.watch_leftovers.len();
+            let text = if n == 0 {
+                "Checked install folders. No leftover folders stood out.".into()
+            } else if n == 1 {
+                "Found 1 leftover folder.".into()
+            } else {
+                format!("Found {n} leftover folders.")
+            };
+            ui.label(RichText::new(text).color(p.muted));
         }
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(strong("Grew since the last scan", 15.0));

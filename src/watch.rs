@@ -3,12 +3,22 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::apps;
-use crate::model::Suggestion;
+use crate::model::{lock, Suggestion};
 use crate::winutil::{can_modify, folder_size, local_appdata, program_data};
+
+#[derive(Default)]
+pub struct LeftoverState {
+    pub running: bool,
+    pub generation: u64,
+    pub stage: String,
+    pub leftovers: Option<Vec<Suggestion>>,
+    pub interrupted: Option<Vec<crate::repair::Interrupted>>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Snapshot {
@@ -67,13 +77,15 @@ pub fn excluded(path: &Path, excludes: &[String]) -> bool {
     })
 }
 
-pub fn uninstall_leftovers() -> Vec<Suggestion> {
-    let installed: Vec<PathBuf> = {
-        let state = std::sync::Arc::new(std::sync::Mutex::new(apps::AppsState::default()));
-        apps::run_load(state.clone());
-        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.apps.iter().filter_map(|a| a.location.clone()).collect()
-    };
+fn set_stage(state: Option<&Arc<Mutex<LeftoverState>>>, text: impl Into<String>) {
+    if let Some(state) = state {
+        lock(state).stage = text.into();
+    }
+}
+
+fn collect_leftovers(state: Option<&Arc<Mutex<LeftoverState>>>) -> Vec<Suggestion> {
+    set_stage(state, "Reading installed apps");
+    let installed = apps::install_locations();
     let roots = [
         PathBuf::from(r"C:\Program Files"),
         PathBuf::from(r"C:\Program Files (x86)"),
@@ -82,6 +94,7 @@ pub fn uninstall_leftovers() -> Vec<Suggestion> {
     ];
     let mut out = Vec::new();
     for root in roots {
+        set_stage(state, format!("Checking {}", root.display()));
         for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
             let path = entry.path();
             if !path.is_dir() {
@@ -116,6 +129,20 @@ pub fn uninstall_leftovers() -> Vec<Suggestion> {
     out.sort_by_key(|s| std::cmp::Reverse(s.size));
     out.truncate(80);
     out
+}
+
+pub fn run_leftovers(state: Arc<Mutex<LeftoverState>>, generation: u64) {
+    let leftovers = collect_leftovers(Some(&state));
+    set_stage(Some(&state), "Checking interrupted moves");
+    let interrupted = crate::repair::list();
+    let mut s = lock(&state);
+    if s.generation != generation {
+        return;
+    }
+    s.running = false;
+    s.stage.clear();
+    s.leftovers = Some(leftovers);
+    s.interrupted = Some(interrupted);
 }
 
 #[cfg(test)]

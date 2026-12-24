@@ -78,6 +78,11 @@ fn read_all() -> Vec<InstalledApp> {
     out
 }
 
+/// Install folders claimed by registered apps. Does not measure folder sizes.
+pub fn install_locations() -> Vec<PathBuf> {
+    read_all().into_iter().filter_map(|a| a.location).collect()
+}
+
 pub fn run_load(state: Arc<Mutex<AppsState>>) {
     let apps = read_all();
     lock(&state).apps = apps.clone();
