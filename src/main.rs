@@ -13,6 +13,7 @@ mod model;
 mod compact;
 mod devices;
 mod ntfs;
+mod optional;
 mod perf;
 mod permissions;
 mod privacy;

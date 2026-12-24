@@ -41,6 +41,8 @@ impl Entry {
                 || self.action == Action::PrivacyOn
                 || self.action == Action::PrivacyOff
                 || self.action == Action::DeviceForget
+                || self.action == Action::FeatureOn
+                || self.action == Action::FeatureOff
                 || !self.changes.is_empty())
     }
 }

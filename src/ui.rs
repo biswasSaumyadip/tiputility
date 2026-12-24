@@ -27,6 +27,7 @@ use crate::scan::{file_item, folder_item, run_scan};
 use crate::schedule::{self, Settings};
 use crate::startup::{self, StartupItem};
 use crate::devices::{self, DeviceItem, DeviceState};
+use crate::optional::{self, FeatureItem, FeatureState};
 use crate::telemetry::{self, TelemetryItem, TelemetryState};
 use crate::theme::{self, bar, card, cell, palette, strong};
 use crate::winutil::{can_modify, drive_root, is_admin, list_drives, shell_open};
@@ -49,13 +50,14 @@ pub enum Page {
     PrivacyPermissions,
     PrivacyTelemetry,
     PrivacyDevices,
+    OptionalFeatures,
     Services,
     Power,
     History,
     Settings,
 }
 
-const PAGES: [(Page, &str); 18] = [
+const PAGES: [(Page, &str); 19] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
@@ -70,6 +72,7 @@ const PAGES: [(Page, &str); 18] = [
     (Page::PrivacyPermissions, "Permissions"),
     (Page::PrivacyTelemetry, "Telemetry"),
     (Page::PrivacyDevices, "Wi-Fi and USB"),
+    (Page::OptionalFeatures, "Optional features"),
     (Page::Services, "Services"),
     (Page::Power, "Power and appearance"),
     (Page::History, "History"),
@@ -115,7 +118,11 @@ const NAV: [NavGroup; 6] = [
     },
     NavGroup {
         label: "System",
-        pages: &[(Page::History, "History"), (Page::Settings, "Settings")],
+        pages: &[
+            (Page::OptionalFeatures, "Optional features"),
+            (Page::History, "History"),
+            (Page::Settings, "Settings"),
+        ],
     },
 ];
 
@@ -144,6 +151,7 @@ impl Page {
             Self::PrivacyPermissions => '\u{E8D7}',
             Self::PrivacyTelemetry => '\u{E9D9}',
             Self::PrivacyDevices => '\u{E701}',
+            Self::OptionalFeatures => '\u{E7B8}',
             Self::Services => '\u{E90F}',
             Self::Power => '\u{E945}',
             Self::History => '\u{E81C}',
@@ -308,6 +316,12 @@ pub struct App {
     device_loaded: bool,
     device_pending: Option<DeviceItem>,
     device_search: String,
+    features: Vec<FeatureItem>,
+    feature_scan: Arc<Mutex<FeatureState>>,
+    feature_gen: u64,
+    feature_loaded: bool,
+    feature_pending: Option<(FeatureItem, bool)>,
+    feature_search: String,
     nav_reveal: bool,
 }
 
@@ -429,6 +443,12 @@ impl App {
             device_loaded: false,
             device_pending: None,
             device_search: String::new(),
+            features: Vec::new(),
+            feature_scan: Default::default(),
+            feature_gen: 0,
+            feature_loaded: false,
+            feature_pending: None,
+            feature_search: String::new(),
             nav_reveal: true,
         };
         let mut app = app;
@@ -558,6 +578,19 @@ impl App {
         };
         let state = self.device_scan.clone();
         thread::spawn(move || devices::run_list(state, generation));
+    }
+
+    fn start_features(&mut self) {
+        self.feature_gen += 1;
+        let generation = self.feature_gen;
+        *lock(&self.feature_scan) = FeatureState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.feature_scan.clone();
+        thread::spawn(move || optional::run_list(state, generation));
     }
 
     fn start_services(&mut self) {
@@ -867,6 +900,15 @@ impl App {
             }
         }
         {
+            let mut features = lock(&self.feature_scan);
+            if features.generation == self.feature_gen {
+                if let Some(found) = features.result.take() {
+                    self.features = found;
+                    self.feature_loaded = true;
+                }
+            }
+        }
+        {
             let mut leftovers = lock(&self.app_leftover_scan);
             if leftovers.generation == self.app_leftover_gen {
                 if let Some(found) = leftovers.result.take() {
@@ -924,6 +966,7 @@ impl App {
             self.permission_loaded = false;
             self.telemetry_loaded = false;
             self.device_loaded = false;
+            self.feature_loaded = false;
             self.power_plans.clear();
             self.lock_holders.clear();
             if let Some(app) = self.last_uninstalled.clone() {
@@ -959,6 +1002,7 @@ impl App {
             || lock(&self.permission_scan).running
             || lock(&self.telemetry_scan).running
             || lock(&self.device_scan).running
+            || lock(&self.feature_scan).running
             || lock(&self.lock_scan).running
             || lock(&self.app_leftover_scan).running
             || !self.icon_pending.is_empty();
@@ -1000,6 +1044,7 @@ impl eframe::App for App {
                 Page::PrivacyPermissions => self.permissions_page(ui),
                 Page::PrivacyTelemetry => self.telemetry_page(ui),
                 Page::PrivacyDevices => self.devices_page(ui),
+                Page::OptionalFeatures => self.features_page(ui),
                 Page::Services => self.services_page(ui),
                 Page::Power => self.power_page(ui),
                 Page::History => self.history_page(ui),
@@ -1014,6 +1059,7 @@ impl eframe::App for App {
         self.permission_dialog(ctx);
         self.telemetry_dialog(ctx);
         self.device_dialog(ctx);
+        self.feature_dialog(ctx);
         self.repair_dialog(ctx);
         self.lock_dialog(ctx);
         self.job_dialog(ctx);
@@ -2095,6 +2141,8 @@ impl App {
                         Action::PrivacyOff => "Turned off",
                         Action::DeviceForget => "Forgot",
                         Action::DeviceRemove => "Removed",
+                        Action::FeatureOn => "Turned on",
+                        Action::FeatureOff => "Turned off",
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
@@ -3054,6 +3102,8 @@ impl App {
                 ui.label("This puts the previous advertising ID or diagnostic privacy switch back.");
             } else if e.action == Action::DeviceForget {
                 ui.label("This saves the Wi-Fi network again. The password stays hidden.");
+            } else if matches!(e.action, Action::FeatureOn | Action::FeatureOff) {
+                ui.label("This puts the optional feature back to its previous state. Windows may ask for a restart.");
             } else {
                 ui.label("New cache files will go to their original location again. Cleared files are not restored.");
             }
@@ -3484,6 +3534,105 @@ impl App {
         }
         if go || cancel || closed {
             self.device_pending = None;
+        }
+    }
+
+    fn features_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.feature_scan).running;
+        let mut refresh = false;
+        Self::title(
+            ui,
+            "Optional features",
+            "Turn a feature on or off after you confirm.",
+            |ui| {
+                refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
+            },
+        );
+        if !scanning && (refresh || !self.feature_loaded) {
+            self.start_features();
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Windows optional features").clicked() {
+                let _ = shell_open("open", "optionalfeatures.exe", "");
+            }
+        });
+        ui.add_space(8.0);
+        ui.add(TextEdit::singleline(&mut self.feature_search).hint_text("Search features").desired_width(280.0));
+        ui.add_space(8.0);
+        let scanning = scanning || lock(&self.feature_scan).running;
+        if scanning {
+            let stage = lock(&self.feature_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.features.is_empty() {
+                return;
+            }
+        }
+        let needle = self.feature_search.trim().to_lowercase();
+        let mut pending = None;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut shown = 0;
+                for item in &self.features {
+                    let text = format!("{} {} {}", item.name, item.feature, item.value).to_lowercase();
+                    if !needle.is_empty() && !text.contains(&needle) {
+                        continue;
+                    }
+                    if shown > 0 {
+                        ui.separator();
+                    }
+                    shown += 1;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::hover());
+                    let (text, action) = rect.split_left_right_at_x(rect.right() - 120.0);
+                    cell(ui, text, Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(strong(format!("{}  · {}", item.name, item.value), 14.0)).truncate());
+                    });
+                    cell(ui, action, Layout::right_to_left(Align::Center), |ui| {
+                        ui.push_id(&item.id, |ui| {
+                            let label = if item.on { "Turn off" } else { "Turn on" };
+                            let button = ui
+                                .add_enabled(!item.locked, egui::Button::new(label))
+                                .on_disabled_hover_text(&item.lock_reason);
+                            if button.clicked() {
+                                pending = Some((item.clone(), !item.on));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if let Some(choice) = pending {
+            self.feature_pending = Some(choice);
+        }
+    }
+
+    fn feature_dialog(&mut self, ctx: &egui::Context) {
+        let Some((item, on)) = self.feature_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "feature", |ui| {
+            let verb = if on { "Turn on" } else { "Turn off" };
+            ui.label(strong(format!("{verb} {}?", item.name), 20.0));
+            ui.label(&item.feature);
+            ui.label("Windows may ask for a restart after this change.");
+            ui.label("History can undo this change.");
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, verb).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            if let Err(e) = optional::set_on(&item, on, self.settings.dry_run) {
+                self.notice = Some(e);
+            } else if self.settings.dry_run {
+                self.notice = Some("Dry run: the optional feature was not changed.".into());
+            }
+            self.feature_loaded = false;
+            self.history = history::load();
+        }
+        if go || cancel || closed {
+            self.feature_pending = None;
         }
     }
 

@@ -30,6 +30,8 @@ pub enum Action {
     PrivacyOff,
     DeviceForget,
     DeviceRemove,
+    FeatureOn,
+    FeatureOff,
 }
 
 impl Action {
@@ -58,6 +60,8 @@ impl Action {
             Self::PrivacyOff => "Turn off",
             Self::DeviceForget => "Forget",
             Self::DeviceRemove => "Remove",
+            Self::FeatureOn => "Turn on",
+            Self::FeatureOff => "Turn off",
         }
     }
 }

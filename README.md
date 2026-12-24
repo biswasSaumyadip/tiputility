@@ -25,10 +25,11 @@ Double-click `run.bat`, or:
 - **Permissions** — each app shows camera, microphone, location, and notifications together. Click an icon to cycle Enable, Ask, or Disable after you confirm. Blue is on, yellow asks first, grey is off. Notifications are Enable or Disable. History can undo a change.
 - **Telemetry** — advertising ID, diagnostic data, tailored experiences, and inking and typing. Change a switch after you confirm. Diagnostic data needs administrator rights, and a Windows policy can lock it. History can undo a change.
 - **Wi-Fi and USB** — saved Wi-Fi networks and USB devices this PC has seen. Passwords stay hidden. Forget a network after you confirm. History can put a forgotten network back. USB history can be removed only when the device is unplugged, and only with administrator rights.
+- **Optional features** — Windows features such as WSL, Hyper-V, Sandbox, and .NET. Turn one on or off after you confirm. Changing a feature needs administrator rights, and Windows may ask for a restart. History can undo a change.
 - **Startup** — logon items, scheduled tasks, and Explorer add-ons. Disable or enable after you confirm. History can undo a disable. Winlogon stays locked.
 - **Services** — disable optional services. Windows services stay protected. History can undo a disable.
 - **Power and appearance** — power plans, UI effects, animations, and transparency.
-- **History** — undo moves, cache redirects, startup disables, service disables, permission changes, privacy switch changes, and forgotten Wi-Fi networks.
+- **History** — undo moves, cache redirects, startup disables, service disables, permission changes, privacy switch changes, forgotten Wi-Fi networks, and optional feature changes.
 - **Settings** — dry run, scheduled cache cleanup, tray warnings, installer age, and excluded folders.
 
 The sidebar groups these as Storage, Privacy, Performance, and System.
