@@ -12,7 +12,7 @@ Double-click `run.bat`, or:
 
 ## Pages
 
-- **Overview** — free space on each drive. Pick a drive in the sidebar, or use **Manage this drive**.
+- **Overview** — free space on each drive. Pick a drive from the sidebar icons, or use **Manage this drive**. Hover a drive icon to see its name.
 - **Clean up** — caches, browser leftovers, folders, large files, and Windows items. Each row can be cleaned, moved, recycled, or deleted.
 - **Duplicates** — extra copies of the same personal file. Recycle extras after you choose which copy to keep.
 - **Space explorer** — every folder on the selected drive, largest first.

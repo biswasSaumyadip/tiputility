@@ -717,15 +717,37 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Drive").small().color(p.muted));
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         for d in self.drives.clone() {
                             let selected = d.letter == self.source;
                             let texture = self.texture(ui.ctx(), &format!("drive:{}", d.letter), || crate::icon::from_drive(d.letter));
-                            ui.horizontal(|ui| {
-                                Self::show_icon(ui, texture, '\u{EDA2}');
-                                if ui.selectable_label(selected, format!("{}:", d.letter)).clicked() {
-                                    self.select_drive(d.letter);
-                                }
-                            });
+                            let title = if d.letter == 'C' {
+                                "Windows (C:)".to_string()
+                            } else {
+                                format!("Drive {}:", d.letter)
+                            };
+                            let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
+                            if selected || r.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+                            }
+                            if selected {
+                                ui.painter().rect_stroke(rect, CornerRadius::same(5), egui::Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
+                            }
+                            let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
+                            if let Some(texture) = texture {
+                                ui.painter().image(
+                                    texture.id(),
+                                    icon_rect,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
+                            } else {
+                                ui.put(icon_rect, Label::new(theme::icon('\u{EDA2}', 14.0)));
+                            }
+                            r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &title));
+                            if r.on_hover_text(format!("{title}\n{} free of {}", human(d.free), human(d.total))).clicked() {
+                                self.select_drive(d.letter);
+                            }
                         }
                     });
                     if let Some(c) = self.drives.iter().find(|d| d.letter == self.source) {
