@@ -22,7 +22,7 @@ Double-click `run.bat`, or:
 - **Locks** — see which app has a file open. Close that app only after you confirm.
 - **Browser privacy** — cookies, history, and sessions. Passwords and bookmarks stay.
 - **Traces** — recent files, jump lists, clipboard, and activity history.
-- **Startup** — disable or enable items that launch with Windows. History can undo a disable.
+- **Startup** — logon items, scheduled tasks, and Explorer add-ons. Disable or enable after you confirm. History can undo a disable. Winlogon stays locked.
 - **Services** — disable optional services. Windows services stay protected. History can undo a disable.
 - **Power and appearance** — power plans, UI effects, animations, and transparency.
 - **History** — undo moves, cache redirects, startup disables, and service disables.

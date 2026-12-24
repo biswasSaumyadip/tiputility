@@ -198,6 +198,7 @@ pub struct App {
     startup_gen: u64,
     startup_loaded: bool,
     startup_pending: Option<(StartupItem, bool)>,
+    startup_filter: startup::StartupGroupFilter,
 
     settings: Settings,
     recover: Vec<Suggestion>,
@@ -295,6 +296,7 @@ impl App {
             startup_gen: 0,
             startup_loaded: false,
             startup_pending: None,
+            startup_filter: startup::StartupGroupFilter::All,
             settings: schedule::load(),
             recover: Vec::new(),
             recover_scan: Default::default(),
@@ -1824,22 +1826,35 @@ impl App {
         let p = palette(ui);
         let scanning = lock(&self.startup_scan).running;
         let mut refresh = false;
-        Self::title(ui, "Startup", "Disable items you do not need. Windows and Microsoft entries are marked high risk.", |ui| {
+        Self::title(ui, "Startup", "Logon items, scheduled tasks, and Explorer add-ons. Windows and Microsoft entries are marked high risk.", |ui| {
             refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
         });
         if !scanning && (refresh || !self.startup_loaded) {
             self.start_startup();
         }
+        ui.horizontal(|ui| {
+            for filter in [
+                startup::StartupGroupFilter::All,
+                startup::StartupGroupFilter::Logon,
+                startup::StartupGroupFilter::Task,
+                startup::StartupGroupFilter::Explorer,
+            ] {
+                if ui.selectable_label(self.startup_filter == filter, filter.label()).clicked() {
+                    self.startup_filter = filter;
+                }
+            }
+        });
         let scanning = scanning || lock(&self.startup_scan).running;
+        let shown: Vec<_> = self.startup.iter().filter(|item| self.startup_filter.keeps(item.group)).cloned().collect();
         if scanning {
             let stage = lock(&self.startup_scan).stage.clone();
             ui.label(RichText::new(format!("{stage}…")).color(p.muted));
             ui.spinner();
-            if self.startup.is_empty() {
+            if shown.is_empty() {
                 return;
             }
         } else if self.startup_loaded {
-            let n = self.startup.len();
+            let n = shown.len();
             let text = if n == 0 {
                 "No startup items found.".into()
             } else if n == 1 {
@@ -1851,14 +1866,14 @@ impl App {
             if n == 0 {
                 return;
             }
-        } else if self.startup.is_empty() {
+        } else if shown.is_empty() {
             return;
         }
         let mut pending = None;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             card(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (i, item) in self.startup.iter().enumerate() {
+                for (i, item) in shown.iter().enumerate() {
                     if i > 0 {
                         ui.separator();
                     }
@@ -1878,7 +1893,9 @@ impl App {
                             .on_hover_text(item.risk.advice());
                     });
                     cell(ui, button, Layout::right_to_left(Align::Center), |ui| {
-                        if item.enabled {
+                        if item.locked {
+                            ui.label(RichText::new("Locked").small().color(p.muted));
+                        } else if item.enabled {
                             if ui.button("Disable").clicked() {
                                 pending = Some((item.clone(), true));
                             }
@@ -2703,6 +2720,9 @@ impl App {
             ui.label(&item.command);
             if item.risk == Risk::High {
                 ui.label("This looks like a Windows or Microsoft item. Disable it only if you know you do not need it.");
+            }
+            if item.group == startup::StartupGroup::Explorer {
+                ui.label("Explorer loads this add-on. A disable can be undone from History.");
             }
             buttons(ui, |ui| {
                 go = theme::primary(ui, true, verb).clicked();
