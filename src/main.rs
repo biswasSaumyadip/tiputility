@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod brand;
 mod browser;
 mod dupes;
 mod explorer;
@@ -19,8 +20,9 @@ mod winutil;
 use eframe::egui::ViewportBuilder;
 
 fn main() -> eframe::Result<()> {
-    // `spaceshift --page "Installed apps"` opens a page directly.
-    // `spaceshift --scheduled-clean` clears only the caches chosen in Settings.
+    brand::migrate_legacy_data();
+    // `diskwise --page "Installed apps"` opens a page directly.
+    // `diskwise --scheduled-clean` clears only the caches chosen in Settings.
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--scheduled-clean") {
         std::process::exit(schedule::run_cli());
@@ -35,11 +37,11 @@ fn main() -> eframe::Result<()> {
         viewport: ViewportBuilder::default()
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_title("SpaceShift"),
+            .with_title(brand::NAME),
         ..Default::default()
     };
     eframe::run_native(
-        "SpaceShift",
+        brand::NAME,
         options,
         Box::new(move |cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, page)))),
     )

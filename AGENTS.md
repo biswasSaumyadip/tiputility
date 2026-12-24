@@ -1,4 +1,4 @@
-# SpaceShift agent rules
+# DiskWise agent rules
 
 Read the current sources before editing. Do not invent APIs, paths, or Windows behavior.
 

@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Action;
 use crate::retarget::Change;
-use crate::winutil::roaming_appdata;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -37,7 +36,7 @@ impl Entry {
 }
 
 fn file() -> PathBuf {
-    roaming_appdata().join("SpaceShift").join("history.json")
+    crate::brand::data_dir().join("history.json")
 }
 
 pub fn load() -> Result<Vec<Entry>, String> {

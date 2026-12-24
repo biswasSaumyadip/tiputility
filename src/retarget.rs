@@ -121,7 +121,7 @@ fn rewrite_env(
                 Err(e) => {
                     return Err(format!(
                         "System variable {name} uses this folder and could not be updated ({e}). \
-                         Restart SpaceShift as administrator and try again."
+                         Restart DiskWise as administrator and try again."
                     ))
                 }
             }

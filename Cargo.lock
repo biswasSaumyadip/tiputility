@@ -717,6 +717,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskwise"
+version = "0.4.0"
+dependencies = [
+ "eframe",
+ "junction",
+ "serde",
+ "serde_json",
+ "walkdir",
+ "windows-sys 0.59.0",
+ "winreg",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2749,19 +2762,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "spaceshift"
-version = "0.4.0"
-dependencies = [
- "eframe",
- "junction",
- "serde",
- "serde_json",
- "walkdir",
- "windows-sys 0.59.0",
- "winreg",
 ]
 
 [[package]]

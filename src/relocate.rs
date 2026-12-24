@@ -200,7 +200,13 @@ fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
 
 fn aside_path(src: &Path) -> PathBuf {
     let mut name = src.file_name().unwrap_or_default().to_os_string();
-    name.push(".spaceshift-old");
+    name.push(crate::brand::ASIDE_SUFFIX);
+    src.with_file_name(name)
+}
+
+fn legacy_aside_path(src: &Path) -> PathBuf {
+    let mut name = src.file_name().unwrap_or_default().to_os_string();
+    name.push(crate::brand::LEGACY_ASIDE_SUFFIX);
     src.with_file_name(name)
 }
 
@@ -216,6 +222,10 @@ pub fn relocate(
     let aside = aside_path(src);
     if fs::symlink_metadata(&aside).is_ok() {
         return Err(format!("{} is left from an interrupted move. Check it first.", aside.display()));
+    }
+    let legacy = legacy_aside_path(src);
+    if fs::symlink_metadata(&legacy).is_ok() {
+        return Err(format!("{} is left from an interrupted move. Check it first.", legacy.display()));
     }
     if fs::symlink_metadata(dest).is_ok() {
         return Err(format!("{} already exists.", dest.display()));
@@ -292,7 +302,7 @@ mod tests {
     fn setup(name: &str) -> (PathBuf, PathBuf) {
         let src = std::env::temp_dir().join(format!("spaceshift-test-{name}"));
         let dest = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("move-{name}"));
-        for p in [&src, &dest, &aside_path(&src)] {
+        for p in [&src, &dest, &aside_path(&src), &legacy_aside_path(&src)] {
             remove_tree(p, None, false);
         }
         fs::create_dir_all(src.join(r"apps\tool\1.0")).unwrap();

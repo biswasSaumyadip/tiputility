@@ -1,4 +1,4 @@
-# SpaceShift
+# DiskWise
 
 Native Rust Windows app for managing a small C: drive. It scans first, shows suggestions, and only changes anything after you confirm.
 
@@ -7,7 +7,7 @@ Native Rust Windows app for managing a small C: drive. It scans first, shows sug
 Double-click `run.bat`, or:
 
 ```powershell
-.\target\release\spaceshift.exe
+.\target\release\diskwise.exe
 ```
 
 ## Pages
@@ -35,6 +35,6 @@ Double-click `run.bat`, or:
 - Windows, Program Files, ProgramData, and profile roots cannot be moved or deleted from here.
 - A move copies first, checks the copy, then removes the original. If anything fails, the original is put back.
 - Locked files are skipped and listed.
-- History is saved in `%APPDATA%\SpaceShift\history.json`.
+- History is saved in `%APPDATA%\DiskWise\history.json`.
 
 Some Windows caches and hibernation need **Restart as administrator**.

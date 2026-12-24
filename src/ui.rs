@@ -341,7 +341,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.label(strong("SpaceShift", 18.0));
+                    ui.label(strong(crate::brand::NAME, 18.0));
                 });
                 ui.add_space(12.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -919,7 +919,7 @@ impl App {
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
-                            "{}  Interrupted. The original is at {} or beside it, ending in .spaceshift-old",
+                            "{}  Interrupted. The original is at {} or beside it, ending in .diskwise-old",
                             e.when, e.from.display()
                         ),
                         (_, Some(to)) => format!("{}  {} → {}", e.when, e.from.display(), to.display()),

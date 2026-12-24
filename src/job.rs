@@ -362,7 +362,7 @@ fn move_item(rep: &Reporter, item: &Suggestion, opts: &Options) -> Result<(), St
     });
     rep.log(Level::Ok, format!("{}: moved to {}", item.title, target.display()));
     if left > 0 {
-        rep.log(Level::Warn, format!("{left} old files could not be removed (.spaceshift-old)"));
+        rep.log(Level::Warn, format!("{left} old files could not be removed (.diskwise-old)"));
     }
     if item.section != Section::File && !can_redirect(&item.id) && !link {
         rep.log(Level::Warn, format!("{}: apps that used it need the new path set by hand", item.title));

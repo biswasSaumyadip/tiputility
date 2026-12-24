@@ -13,7 +13,7 @@ use winreg::{RegKey, RegValue};
 use crate::history::{self, Entry, Status};
 use crate::model::{Action, Risk};
 use crate::retarget::Change;
-use crate::winutil::{now_string, roaming_appdata, user_profile};
+use crate::winutil::{now_string, user_profile};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -68,7 +68,7 @@ fn target_exists(command: &str) -> bool {
 }
 
 fn disabled_dir() -> PathBuf {
-    roaming_appdata().join("SpaceShift").join("startup-disabled")
+    crate::brand::data_dir().join("startup-disabled")
 }
 
 fn list_run(machine: bool, once: bool) -> Vec<StartupItem> {
@@ -162,7 +162,7 @@ fn list_tasks() -> Vec<StartupItem> {
 }
 
 fn list_disabled_backups() -> Vec<StartupItem> {
-    let dir = roaming_appdata().join("SpaceShift").join("startup-backups");
+    let dir = crate::brand::data_dir().join("startup-backups");
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -181,7 +181,7 @@ fn list_disabled_backups() -> Vec<StartupItem> {
                 enabled: false,
                 risk: Risk::Medium,
                 command: backup.command,
-                location: "Disabled by SpaceShift".into(),
+                location: "Disabled by DiskWise".into(),
                 name,
                 kind: backup.kind,
             })
@@ -211,7 +211,7 @@ pub fn list() -> Vec<StartupItem> {
 
 fn backup_path(id: &str) -> PathBuf {
     let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    roaming_appdata().join("SpaceShift").join("startup-backups").join(format!("{safe}.json"))
+    crate::brand::data_dir().join("startup-backups").join(format!("{safe}.json"))
 }
 
 fn write_backup(id: &str, backup: &Backup) -> Result<String, String> {
@@ -267,7 +267,7 @@ pub fn disable(item: &StartupItem) -> Result<(), String> {
 }
 
 pub fn enable(item: &StartupItem) -> Result<(), String> {
-    let dir = roaming_appdata().join("SpaceShift").join("startup-backups");
+    let dir = crate::brand::data_dir().join("startup-backups");
     for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
         let Ok(backup) = serde_json::from_str::<Backup>(&text) else { continue };

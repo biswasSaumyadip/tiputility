@@ -12,10 +12,10 @@ use crate::browser;
 use crate::job::{self, Options, ScheduledClean};
 use crate::model::{Action, JobState, ScanState};
 use crate::scan;
-use crate::winutil::{drive_space, now_string, roaming_appdata};
+use crate::winutil::{drive_space, now_string};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const TASK: &str = "SpaceShiftClean";
+const TASK: &str = crate::brand::TASK;
 const LOW_SPACE: u64 = 15 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,7 +66,7 @@ pub fn default_ids() -> Vec<String> {
 }
 
 fn file() -> PathBuf {
-    roaming_appdata().join("SpaceShift").join("settings.json")
+    crate::brand::data_dir().join("settings.json")
 }
 
 pub fn load() -> Settings {
@@ -80,7 +80,7 @@ pub fn save(settings: &Settings) -> Result<(), String> {
 }
 
 fn exe() -> String {
-    std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "spaceshift.exe".into())
+    std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| crate::brand::EXE.into())
 }
 
 fn schtasks(args: &[&str]) -> Result<(), String> {

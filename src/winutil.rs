@@ -253,6 +253,7 @@ pub fn can_modify(path: &Path) -> bool {
         format!(r"{local}\docker"),
         format!(r"{roaming}\microsoft"),
         format!(r"{roaming}\spaceshift"),
+        format!(r"{roaming}\diskwise"),
     ];
     if blocked.iter().any(|b| is_under(&p, b)) {
         return false;
