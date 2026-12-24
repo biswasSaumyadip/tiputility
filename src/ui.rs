@@ -9,7 +9,7 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, SidePanel, TextEdit, TextureHandle, TopBottomPanel, Ui, UiBuilder,
 };
 
-use crate::apps::{self, AppsState, InstalledApp};
+use crate::apps::{self, AppLeftoverState, AppsState, InstalledApp};
 use crate::browser;
 use crate::dupes::{self, DupeGroup, DupeState};
 use crate::perf::{self, PowerPlan};
@@ -163,6 +163,11 @@ pub struct App {
     app_sort: AppSort,
     app_search: String,
     removing: Option<InstalledApp>,
+    last_uninstalled: Option<InstalledApp>,
+    app_leftovers: Vec<Suggestion>,
+    app_leftover_scan: Arc<Mutex<AppLeftoverState>>,
+    app_leftover_gen: u64,
+    app_leftover_scanned: bool,
 
     pending: Vec<Suggestion>,
     acknowledged: bool,
@@ -250,6 +255,11 @@ impl App {
             app_sort: AppSort::Size,
             app_search: String::new(),
             removing: None,
+            last_uninstalled: None,
+            app_leftovers: Vec::new(),
+            app_leftover_scan: Default::default(),
+            app_leftover_gen: 0,
+            app_leftover_scanned: false,
             pending: Vec::new(),
             acknowledged: false,
             job: Default::default(),
@@ -470,6 +480,22 @@ impl App {
         self.start_lock_scan();
     }
 
+    fn start_app_leftovers(&mut self, app: InstalledApp) {
+        self.app_leftover_gen += 1;
+        let generation = self.app_leftover_gen;
+        *lock(&self.app_leftover_scan) = AppLeftoverState {
+            running: true,
+            generation,
+            app_name: app.name.clone(),
+            result: None,
+        };
+        self.last_uninstalled = Some(app.clone());
+        self.app_leftovers.clear();
+        self.app_leftover_scanned = false;
+        let state = self.app_leftover_scan.clone();
+        thread::spawn(move || apps::run_leftover_scan(state, app, generation));
+    }
+
     fn start_apps(&self) {
         let mut s = lock(&self.apps);
         if !s.running {
@@ -603,6 +629,15 @@ impl App {
             }
         }
         {
+            let mut leftovers = lock(&self.app_leftover_scan);
+            if leftovers.generation == self.app_leftover_gen {
+                if let Some(found) = leftovers.result.take() {
+                    self.app_leftovers = found;
+                    self.app_leftover_scanned = true;
+                }
+            }
+        }
+        {
             let mut locks = lock(&self.lock_scan);
             if locks.generation == self.lock_gen {
                 if let Some(found) = locks.result.take() {
@@ -637,6 +672,9 @@ impl App {
             self.service_loaded = false;
             self.power_plans.clear();
             self.lock_holders.clear();
+            if let Some(app) = self.last_uninstalled.clone() {
+                self.start_app_leftovers(app);
+            }
         }
         if self.settings.tray_warn && self.last_space_check.elapsed() > Duration::from_secs(30) {
             self.last_space_check = std::time::Instant::now();
@@ -663,7 +701,8 @@ impl App {
             || lock(&self.startup_scan).running
             || lock(&self.privacy_scan).running
             || lock(&self.service_scan).running
-            || lock(&self.lock_scan).running;
+            || lock(&self.lock_scan).running
+            || lock(&self.app_leftover_scan).running;
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -680,7 +719,7 @@ impl eframe::App for App {
         self.sidebar(ctx);
         if matches!(
             self.page,
-            Page::Clean | Page::Dupes | Page::Recover | Page::PrivacyBrowser | Page::PrivacyTraces | Page::Power
+            Page::Clean | Page::Dupes | Page::Recover | Page::Apps | Page::PrivacyBrowser | Page::PrivacyTraces | Page::Power
         ) {
             self.selection_bar(ctx);
         }
@@ -1044,6 +1083,8 @@ impl App {
             dupes::extras(&self.dupe_groups)
         } else if self.page == Page::Recover {
             self.recover.iter().filter(|i| i.selected).cloned().collect()
+        } else if self.page == Page::Apps {
+            self.app_leftovers.iter().filter(|i| i.selected).cloned().collect()
         } else if matches!(self.page, Page::PrivacyBrowser | Page::PrivacyTraces | Page::Power) {
             self.privacy.iter().filter(|i| i.selected).cloned().collect()
         } else {
@@ -1068,6 +1109,7 @@ impl App {
                             self.items.iter_mut().for_each(|i| i.selected = false);
                             self.recover.iter_mut().for_each(|i| i.selected = false);
                             self.privacy.iter_mut().for_each(|i| i.selected = false);
+                            self.app_leftovers.iter_mut().for_each(|i| i.selected = false);
                             for group in &mut self.dupe_groups {
                                 for file in &mut group.files {
                                     file.selected = false;
@@ -1284,8 +1326,14 @@ impl App {
             self.start_apps();
         }
         let mut refresh = false;
-        Self::title(ui, "Installed apps", "Uninstalling opens the app's own uninstaller.", |ui| {
+        Self::title(ui, "Installed apps", "Uninstalling opens the app's own uninstaller. Leftover folders are listed for review afterward.", |ui| {
             refresh = ui.add_enabled(!running, egui::Button::new("Refresh")).clicked();
+            if let Some(app) = self.last_uninstalled.clone() {
+                let scanning = lock(&self.app_leftover_scan).running;
+                if ui.add_enabled(!scanning, egui::Button::new("Scan leftovers")).clicked() {
+                    self.start_app_leftovers(app);
+                }
+            }
             if ui.button("Store apps").on_hover_text("Open Windows Settings, where Store apps can be moved or removed").clicked() {
                 let _ = shell_open("open", "ms-settings:appsfeatures", "");
             }
@@ -1306,6 +1354,42 @@ impl App {
             }
         });
         ui.add_space(4.0);
+
+        let leftover_running = lock(&self.app_leftover_scan).running;
+        if leftover_running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let name = lock(&self.app_leftover_scan).app_name.clone();
+                ui.label(RichText::new(format!("Looking for leftover folders from {name}…")).color(p.muted));
+            });
+        } else if let Some(app) = &self.last_uninstalled {
+            if !self.app_leftover_scanned {
+                ui.label(RichText::new(format!("When {} finishes uninstalling, click Scan leftovers.", app.name)).color(p.muted));
+            } else {
+                let n = self.app_leftovers.len();
+                let text = if n == 0 {
+                    format!("No leftover folders stood out for {}.", app.name)
+                } else if n == 1 {
+                    format!("Found 1 leftover folder for {}. Review before recycling.", app.name)
+                } else {
+                    format!("Found {n} leftover folders for {}. Review before recycling.", app.name)
+                };
+                ui.label(RichText::new(text).color(p.muted));
+                if n > 0 {
+                    let can_move = false;
+                    card(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (i, item) in self.app_leftovers.iter_mut().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            item_row(ui, item, can_move);
+                        }
+                    });
+                }
+            }
+            ui.add_space(8.0);
+        }
 
         let needle = self.app_search.trim().to_lowercase();
         list.retain(|a| {
@@ -2118,7 +2202,7 @@ impl App {
         let (mut go, mut cancel) = (false, false);
         let closed = dialog(ctx, "uninstall", |ui| {
             ui.label(strong(format!("Uninstall {}?", app.name), 20.0));
-            ui.label("Its own uninstaller will open. Refresh this list when it finishes.");
+            ui.label("Its own uninstaller will open. When it finishes, click Scan leftovers. Nothing is removed until you review it.");
             buttons(ui, |ui| {
                 go = theme::primary(ui, true, "Open uninstaller").clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -2127,6 +2211,11 @@ impl App {
         if go {
             if let Err(e) = apps::uninstall(&app) {
                 self.notice = Some(e);
+            } else {
+                self.last_uninstalled = Some(app);
+                self.app_leftovers.clear();
+                self.app_leftover_scanned = false;
+                self.notice = Some("When the uninstaller finishes, click Scan leftovers.".into());
             }
         }
         if go || cancel || closed {

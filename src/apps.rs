@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -6,8 +7,8 @@ use std::thread;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use winreg::RegKey;
 
-use crate::model::lock;
-use crate::winutil::{folder_size, shell_open};
+use crate::model::{lock, Action, Risk, Suggestion};
+use crate::winutil::{can_modify, drive_root, folder_size, list_drives, local_appdata, program_data, roaming_appdata, shell_open};
 
 #[derive(Clone, Debug, Default)]
 pub struct InstalledApp {
@@ -150,6 +151,125 @@ pub fn uninstall(app: &InstalledApp) -> Result<(), String> {
     shell_open("open", &file, &args)
 }
 
+#[derive(Default)]
+pub struct AppLeftoverState {
+    pub running: bool,
+    pub generation: u64,
+    pub app_name: String,
+    pub result: Option<Vec<Suggestion>>,
+}
+
+pub fn run_leftover_scan(state: Arc<Mutex<AppLeftoverState>>, app: InstalledApp, generation: u64) {
+    let leftovers = leftovers_for(&app);
+    let mut slot = lock(&state);
+    if slot.generation == generation {
+        slot.result = Some(leftovers);
+        slot.running = false;
+    }
+}
+
+/// Folders that still look like they belong to this app after its uninstaller ran.
+pub fn leftovers_for(app: &InstalledApp) -> Vec<Suggestion> {
+    let mut found = Vec::new();
+    if let Some(dir) = &app.location {
+        push_leftover(&mut found, dir, "Install folder is still here after uninstall.");
+    }
+    let app_name = slug(&app.name);
+    let folder_name = app
+        .location
+        .as_ref()
+        .and_then(|dir| dir.file_name())
+        .map(|name| slug(&name.to_string_lossy()))
+        .unwrap_or_default();
+    let publisher = slug(&app.publisher);
+    for root in leftover_roots() {
+        let Ok(entries) = fs::read_dir(&root) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            if skip_shared(&folder) {
+                continue;
+            }
+            if name_matches(&folder, &app_name, &folder_name) {
+                push_leftover(&mut found, &path, "Name matches the uninstalled app.");
+                continue;
+            }
+            if publisher.len() >= 4 && folder_matches(&folder, &publisher) {
+                let Ok(children) = fs::read_dir(&path) else { continue };
+                for child in children.flatten() {
+                    let child_path = child.path();
+                    if !child_path.is_dir() {
+                        continue;
+                    }
+                    let child_name = child.file_name().to_string_lossy().into_owned();
+                    if name_matches(&child_name, &app_name, &folder_name) {
+                        push_leftover(&mut found, &child_path, "Name matches the uninstalled app.");
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by_key(|s| std::cmp::Reverse(s.size));
+    found
+}
+
+fn leftover_roots() -> Vec<PathBuf> {
+    let mut roots = vec![local_appdata(), roaming_appdata(), program_data(), local_appdata().join("Programs")];
+    for drive in list_drives() {
+        let root = drive_root(drive.letter);
+        roots.push(root.join("Program Files"));
+        roots.push(root.join("Program Files (x86)"));
+    }
+    roots
+}
+
+fn skip_shared(folder: &str) -> bool {
+    matches!(
+        slug(folder).as_str(),
+        "windows" | "microsoft" | "commonfiles" | "windowsapps" | "packages" | "temp" | "microsoftnet"
+    )
+}
+
+fn name_matches(folder: &str, app_name: &str, folder_name: &str) -> bool {
+    folder_matches(folder, app_name) || (!folder_name.is_empty() && folder_matches(folder, folder_name))
+}
+
+fn folder_matches(folder: &str, name: &str) -> bool {
+    let folder = slug(folder);
+    let name = slug(name);
+    name.len() >= 4 && (folder == name || folder.starts_with(&name))
+}
+
+fn slug(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+fn push_leftover(out: &mut Vec<Suggestion>, path: &Path, detail: &str) {
+    if out.iter().any(|item| item.path == path) || !path.is_dir() {
+        return;
+    }
+    let size = folder_size(path, None);
+    if size == 0 {
+        return;
+    }
+    let mut item = crate::scan::folder_item(path, size);
+    item.id = format!("leftover:{}", path.display());
+    item.detail = detail.into();
+    item.risk = Risk::Medium;
+    item.selected = false;
+    if can_modify(path) {
+        item.options = vec![Action::Recycle, Action::Delete];
+        item.action = Action::Recycle;
+    } else {
+        item.options.clear();
+        item.detail = format!("{detail} Protected from changes here.");
+    }
+    out.push(item);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +282,30 @@ mod tests {
         assert_eq!(t("MsiExec.exe /I{AB-1}"), ("MsiExec.exe".into(), "/X{AB-1}".into()));
         assert_eq!(t("steam://uninstall/42"), ("steam://uninstall/42".into(), "".into()));
         assert_eq!(t(r#""C:\Steam\steam.exe" steam://uninstall/42"#).1, "steam://uninstall/42");
+    }
+
+    #[test]
+    fn leftover_names_need_a_real_match() {
+        assert!(folder_matches("BraveSoftware", "Brave"));
+        assert!(folder_matches("Notepad++", "Notepad++"));
+        assert!(!folder_matches("Microsoft", "Word"));
+        assert!(!folder_matches("App", "Application"));
+        assert!(!name_matches("Microsoft", "word", ""));
+    }
+
+    #[test]
+    fn leftover_scan_finds_a_remaining_install_folder() {
+        let dir = std::env::temp_dir().join("diskwise-leftover-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("keep.txt"), b"leftover").unwrap();
+        let app = InstalledApp {
+            name: "DiskWiseLeftoverTestApp".into(),
+            location: Some(dir.clone()),
+            ..Default::default()
+        };
+        let found = leftovers_for(&app);
+        assert!(found.iter().any(|item| item.path == dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
