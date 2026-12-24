@@ -40,6 +40,7 @@ impl Entry {
                 || self.action == Action::PermissionAsk
                 || self.action == Action::PrivacyOn
                 || self.action == Action::PrivacyOff
+                || self.action == Action::DeviceForget
                 || !self.changes.is_empty())
     }
 }

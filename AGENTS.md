@@ -18,6 +18,7 @@ Read the current sources before editing. Do not invent APIs, paths, or Windows b
 - Broken uninstall listings may be removed only after Review, and only with a backup History can restore. Do not add a general registry cleaner.
 - App permission changes are Enable/Ask/Disable with a backup. Notifications stay Enable/Disable. Touch only ConsentStore camera, microphone, and location keys, plus notification settings. Do not add a general registry cleaner.
 - Telemetry changes are advertising ID, diagnostic data, tailored experiences, and inking/typing, with a backup. Touch only those known privacy values. Diagnostic data needs administrator rights. A Windows policy locks diagnostic data. Do not add a general registry cleaner.
+- Wi-Fi and USB history lists saved networks and USB devices. Forget a Wi-Fi network only after Review, with a backup History can restore. Never show or export a Wi-Fi password in the clear. Remove a USB history entry only after Review, only when the device is unplugged, and only with administrator rights. Do not add a general registry cleaner.
 
 ## Build
 

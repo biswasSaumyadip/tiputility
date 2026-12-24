@@ -150,7 +150,7 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         | Action::ClearClipboard | Action::SetPowerPlan | Action::SetVisualFx => !scheduled,
         Action::StartupOff | Action::StartupOn | Action::ServiceOff | Action::ServiceOn | Action::RemoveListing
         | Action::PermissionAllow | Action::PermissionDeny | Action::PermissionAsk
-        | Action::PrivacyOn | Action::PrivacyOff => false,
+        | Action::PrivacyOn | Action::PrivacyOff | Action::DeviceForget | Action::DeviceRemove => false,
     };
     if !allowed {
         return Err("This location is protected.".into());
@@ -273,6 +273,9 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         }
         Action::PrivacyOn | Action::PrivacyOff => {
             return Err("Privacy switch changes use the Telemetry page.".into());
+        }
+        Action::DeviceForget | Action::DeviceRemove => {
+            return Err("Wi-Fi and USB changes use the Wi-Fi and USB page.".into());
         }
     }
     Ok(())
@@ -539,7 +542,7 @@ mod tests {
         let rep = begin(&Default::default(), 0);
         let opts = Options { dest: None, link: false, redirect_caches: false, dry_run: true };
         let ids = vec!["test".into()];
-        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle, Action::DismCleanup, Action::Compact, Action::ClearClipboard, Action::SetPowerPlan, Action::SetVisualFx, Action::RemoveListing, Action::PermissionAllow, Action::PermissionDeny, Action::PermissionAsk, Action::PrivacyOn, Action::PrivacyOff] {
+        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle, Action::DismCleanup, Action::Compact, Action::ClearClipboard, Action::SetPowerPlan, Action::SetVisualFx, Action::RemoveListing, Action::PermissionAllow, Action::PermissionDeny, Action::PermissionAsk, Action::PrivacyOn, Action::PrivacyOff, Action::DeviceForget, Action::DeviceRemove] {
             let mut s = item(crate::winutil::local_appdata().join("Temp"), action);
             s.options = vec![action];
             let r = apply(&rep, &s, &opts, true, &ids);

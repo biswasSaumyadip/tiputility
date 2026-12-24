@@ -11,6 +11,7 @@ mod job;
 mod locks;
 mod model;
 mod compact;
+mod devices;
 mod ntfs;
 mod perf;
 mod permissions;

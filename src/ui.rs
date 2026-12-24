@@ -26,6 +26,7 @@ use crate::retarget::cache_variable;
 use crate::scan::{file_item, folder_item, run_scan};
 use crate::schedule::{self, Settings};
 use crate::startup::{self, StartupItem};
+use crate::devices::{self, DeviceItem, DeviceState};
 use crate::telemetry::{self, TelemetryItem, TelemetryState};
 use crate::theme::{self, bar, card, cell, palette, strong};
 use crate::winutil::{can_modify, drive_root, is_admin, list_drives, shell_open};
@@ -47,13 +48,14 @@ pub enum Page {
     PrivacyTraces,
     PrivacyPermissions,
     PrivacyTelemetry,
+    PrivacyDevices,
     Services,
     Power,
     History,
     Settings,
 }
 
-const PAGES: [(Page, &str); 17] = [
+const PAGES: [(Page, &str); 18] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
@@ -67,6 +69,7 @@ const PAGES: [(Page, &str); 17] = [
     (Page::PrivacyTraces, "Traces"),
     (Page::PrivacyPermissions, "Permissions"),
     (Page::PrivacyTelemetry, "Telemetry"),
+    (Page::PrivacyDevices, "Wi-Fi and USB"),
     (Page::Services, "Services"),
     (Page::Power, "Power and appearance"),
     (Page::History, "History"),
@@ -99,6 +102,7 @@ const NAV: [NavGroup; 6] = [
             (Page::PrivacyTraces, "Traces"),
             (Page::PrivacyPermissions, "Permissions"),
             (Page::PrivacyTelemetry, "Telemetry"),
+            (Page::PrivacyDevices, "Wi-Fi and USB"),
         ],
     },
     NavGroup {
@@ -139,6 +143,7 @@ impl Page {
             Self::PrivacyTraces => '\u{E81C}',
             Self::PrivacyPermissions => '\u{E8D7}',
             Self::PrivacyTelemetry => '\u{E9D9}',
+            Self::PrivacyDevices => '\u{E701}',
             Self::Services => '\u{E90F}',
             Self::Power => '\u{E945}',
             Self::History => '\u{E81C}',
@@ -297,6 +302,13 @@ pub struct App {
     telemetry_gen: u64,
     telemetry_loaded: bool,
     telemetry_pending: Option<(TelemetryItem, bool)>,
+    devices: Vec<DeviceItem>,
+    device_scan: Arc<Mutex<DeviceState>>,
+    device_gen: u64,
+    device_loaded: bool,
+    device_pending: Option<DeviceItem>,
+    device_search: String,
+    nav_reveal: bool,
 }
 
 impl App {
@@ -411,6 +423,13 @@ impl App {
             telemetry_gen: 0,
             telemetry_loaded: false,
             telemetry_pending: None,
+            devices: Vec::new(),
+            device_scan: Default::default(),
+            device_gen: 0,
+            device_loaded: false,
+            device_pending: None,
+            device_search: String::new(),
+            nav_reveal: true,
         };
         let mut app = app;
         app.exclude_text = app.settings.excludes.join("\n");
@@ -526,6 +545,19 @@ impl App {
         };
         let state = self.telemetry_scan.clone();
         thread::spawn(move || telemetry::run_list(state, generation));
+    }
+
+    fn start_devices(&mut self) {
+        self.device_gen += 1;
+        let generation = self.device_gen;
+        *lock(&self.device_scan) = DeviceState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.device_scan.clone();
+        thread::spawn(move || devices::run_list(state, generation));
     }
 
     fn start_services(&mut self) {
@@ -826,6 +858,15 @@ impl App {
             }
         }
         {
+            let mut devices = lock(&self.device_scan);
+            if devices.generation == self.device_gen {
+                if let Some(found) = devices.result.take() {
+                    self.devices = found;
+                    self.device_loaded = true;
+                }
+            }
+        }
+        {
             let mut leftovers = lock(&self.app_leftover_scan);
             if leftovers.generation == self.app_leftover_gen {
                 if let Some(found) = leftovers.result.take() {
@@ -882,6 +923,7 @@ impl App {
             self.service_loaded = false;
             self.permission_loaded = false;
             self.telemetry_loaded = false;
+            self.device_loaded = false;
             self.power_plans.clear();
             self.lock_holders.clear();
             if let Some(app) = self.last_uninstalled.clone() {
@@ -916,6 +958,7 @@ impl App {
             || lock(&self.service_scan).running
             || lock(&self.permission_scan).running
             || lock(&self.telemetry_scan).running
+            || lock(&self.device_scan).running
             || lock(&self.lock_scan).running
             || lock(&self.app_leftover_scan).running
             || !self.icon_pending.is_empty();
@@ -956,6 +999,7 @@ impl eframe::App for App {
                 Page::PrivacyTraces => self.privacy_page(ui, true),
                 Page::PrivacyPermissions => self.permissions_page(ui),
                 Page::PrivacyTelemetry => self.telemetry_page(ui),
+                Page::PrivacyDevices => self.devices_page(ui),
                 Page::Services => self.services_page(ui),
                 Page::Power => self.power_page(ui),
                 Page::History => self.history_page(ui),
@@ -969,6 +1013,7 @@ impl eframe::App for App {
         self.service_dialog(ctx);
         self.permission_dialog(ctx);
         self.telemetry_dialog(ctx);
+        self.device_dialog(ctx);
         self.repair_dialog(ctx);
         self.lock_dialog(ctx);
         self.job_dialog(ctx);
@@ -995,6 +1040,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if self.nav_page != self.page {
                     self.nav_page = self.page;
+                    self.nav_reveal = true;
                     if let Some(group) = self.page.group() {
                         if let Some(i) = NAV.iter().position(|g| g.label == group) {
                             self.nav_open[i] = true;
@@ -1031,6 +1077,7 @@ impl App {
                         ui.add_space(4.0);
                     }
                 });
+                self.nav_reveal = false;
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.add_space(4.0);
                     if self.admin {
@@ -1102,6 +1149,9 @@ impl App {
                 egui::vec2(3.0, 16.0),
             );
             ui.painter().rect_filled(mark, CornerRadius::same(2), p.accent);
+            if self.nav_reveal {
+                ui.scroll_to_rect(rect, Some(Align::Center));
+            }
         }
         let inset = if nested { 22.0 } else { 12.0 };
         cell(ui, rect.shrink2(egui::vec2(inset, 0.0)), Layout::left_to_right(Align::Center), |ui| {
@@ -2043,6 +2093,8 @@ impl App {
                         Action::PermissionAsk => "Ask first",
                         Action::PrivacyOn => "Turned on",
                         Action::PrivacyOff => "Turned off",
+                        Action::DeviceForget => "Forgot",
+                        Action::DeviceRemove => "Removed",
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
@@ -3000,6 +3052,8 @@ impl App {
                 ui.label("This puts the previous camera, microphone, location, or notification setting back.");
             } else if matches!(e.action, Action::PrivacyOn | Action::PrivacyOff) {
                 ui.label("This puts the previous advertising ID or diagnostic privacy switch back.");
+            } else if e.action == Action::DeviceForget {
+                ui.label("This saves the Wi-Fi network again. The password stays hidden.");
             } else {
                 ui.label("New cache files will go to their original location again. Cleared files are not restored.");
             }
@@ -3303,6 +3357,133 @@ impl App {
         }
         if go || cancel || closed {
             self.telemetry_pending = None;
+        }
+    }
+
+    fn devices_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.device_scan).running;
+        let mut refresh = false;
+        Self::title(
+            ui,
+            "Wi-Fi and USB",
+            "Saved networks and USB devices this PC has seen. Passwords stay hidden. Nothing changes until you confirm.",
+            |ui| {
+                refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
+            },
+        );
+        if !scanning && (refresh || !self.device_loaded) {
+            self.start_devices();
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Wi-Fi settings").clicked() {
+                let _ = shell_open("open", "ms-settings:network-wifi", "");
+            }
+        });
+        ui.add_space(8.0);
+        ui.add(TextEdit::singleline(&mut self.device_search).hint_text("Search networks and devices").desired_width(280.0));
+        ui.add_space(8.0);
+        let scanning = scanning || lock(&self.device_scan).running;
+        if scanning {
+            let stage = lock(&self.device_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.devices.is_empty() {
+                return;
+            }
+        } else if self.device_loaded {
+            ui.label(RichText::new(format!("Found {} items.", self.devices.len())).color(p.muted));
+        }
+        let needle = self.device_search.trim().to_lowercase();
+        let mut pending = None;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut shown = 0;
+                let mut last_kind = None;
+                for item in &self.devices {
+                    let text = format!("{} {} {}", item.name, item.detail, item.value).to_lowercase();
+                    if !needle.is_empty() && !text.contains(&needle) {
+                        continue;
+                    }
+                    if last_kind != Some(item.kind) {
+                        if shown > 0 {
+                            ui.add_space(8.0);
+                        }
+                        ui.label(strong(match item.kind {
+                            devices::Kind::Wifi => "Wi-Fi",
+                            devices::Kind::Usb => "USB",
+                        }, 14.0));
+                        last_kind = Some(item.kind);
+                    } else if shown > 0 {
+                        ui.separator();
+                    }
+                    shown += 1;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+                    let (text, action) = rect.split_left_right_at_x(rect.right() - 120.0);
+                    two_lines(ui, text, &format!("{}  · {}", item.name, item.value), &item.detail);
+                    cell(ui, action, Layout::right_to_left(Align::Center), |ui| {
+                        ui.push_id(&item.id, |ui| {
+                            if item.locked {
+                                ui.label(RichText::new("Locked").color(p.muted)).on_hover_text(&item.lock_reason);
+                            } else {
+                                let label = match item.kind {
+                                    devices::Kind::Wifi => "Forget",
+                                    devices::Kind::Usb => "Remove",
+                                };
+                                if ui.button(label).clicked() {
+                                    pending = Some(item.clone());
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if let Some(choice) = pending {
+            self.device_pending = Some(choice);
+        }
+    }
+
+    fn device_dialog(&mut self, ctx: &egui::Context) {
+        let Some(item) = self.device_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "device", |ui| {
+            let verb = match item.kind {
+                devices::Kind::Wifi => "Forget",
+                devices::Kind::Usb => "Remove",
+            };
+            ui.label(strong(format!("{verb} {}?", item.name), 20.0));
+            ui.label(&item.detail);
+            match item.kind {
+                devices::Kind::Wifi => {
+                    ui.label("Windows will remove this saved network. The password is not shown.");
+                    if item.connected {
+                        ui.label("This PC is using it now, so it will disconnect.");
+                    }
+                    ui.label("History can put the network back.");
+                }
+                devices::Kind::Usb => {
+                    ui.label("This removes the USB history entry. Plug the device in again if you need it.");
+                    ui.label("History cannot put the device record back.");
+                }
+            }
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, verb).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            if let Err(e) = devices::forget(&item, self.settings.dry_run) {
+                self.notice = Some(e);
+            } else if self.settings.dry_run {
+                self.notice = Some("Dry run: the Wi-Fi or USB history was not changed.".into());
+            }
+            self.device_loaded = false;
+            self.history = history::load();
+        }
+        if go || cancel || closed {
+            self.device_pending = None;
         }
     }
 

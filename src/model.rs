@@ -28,6 +28,8 @@ pub enum Action {
     PermissionAsk,
     PrivacyOn,
     PrivacyOff,
+    DeviceForget,
+    DeviceRemove,
 }
 
 impl Action {
@@ -54,6 +56,8 @@ impl Action {
             Self::PermissionAsk => "Ask",
             Self::PrivacyOn => "Turn on",
             Self::PrivacyOff => "Turn off",
+            Self::DeviceForget => "Forget",
+            Self::DeviceRemove => "Remove",
         }
     }
 }
