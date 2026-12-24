@@ -4,10 +4,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-use winreg::RegKey;
+use serde::{Deserialize, Serialize};
+use winreg::enums::{RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ};
+use winreg::{RegKey, RegValue};
 
+use crate::history::{self, Entry, Status};
 use crate::model::{lock, Action, Risk, Suggestion};
+use crate::retarget::Change;
+use crate::winutil::now_string;
 use crate::winutil::{can_modify, drive_root, folder_size, list_drives, local_appdata, program_data, roaming_appdata, shell_open};
 
 #[derive(Clone, Debug, Default)]
@@ -23,6 +27,16 @@ pub struct InstalledApp {
     pub installed: String,
     /// DisplayIcon or uninstall path used to load the app icon.
     pub icon: String,
+    /// True when this listing lives under HKLM.
+    pub hive_machine: bool,
+    /// True when this listing lives under WOW6432Node.
+    pub wow64: bool,
+    /// Uninstall subkey name.
+    pub key_name: String,
+    /// InstallLocation even when the folder is gone.
+    pub listed_location: Option<PathBuf>,
+    /// Why this listing looks broken, if it does.
+    pub broken: Option<String>,
 }
 
 #[derive(Default)]
@@ -32,35 +46,34 @@ pub struct AppsState {
     pub apps: Vec<InstalledApp>,
 }
 
-/// An install folder specific to one app, not a shared parent like Program Files.
-fn own_folder(path: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(path.trim().trim_matches('"').trim_end_matches('\\'));
-    let name = p.file_name()?.to_string_lossy().to_lowercase();
-    let shared = ["windows", "system32", "program files", "program files (x86)", "programdata", "users", "common files"];
-    (p.is_absolute() && !shared.contains(&name.as_str()) && p.is_dir()).then_some(p)
+fn uninstall_roots() -> [(winreg::HKEY, &'static str, bool, bool); 3] {
+    [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", true, false),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", true, true),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", false, false),
+    ]
 }
 
-
 fn read_all() -> Vec<InstalledApp> {
-    let keys = [
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-    ];
     let mut out: Vec<InstalledApp> = Vec::new();
-    for (hive, sub) in keys {
+    for (hive, sub, hive_machine, wow64) in uninstall_roots() {
         let Ok(root) = RegKey::predef(hive).open_subkey(sub) else { continue };
-        for key in root.enum_keys().flatten().filter_map(|k| root.open_subkey(k).ok()) {
+        for key_name in root.enum_keys().flatten() {
+            let Ok(key) = root.open_subkey(&key_name) else { continue };
             let text = |n: &str| key.get_value::<String, _>(n).unwrap_or_default().trim().to_string();
             let hidden = key.get_value::<u32, _>("SystemComponent").unwrap_or(0) == 1;
             let (name, uninstall) = (text("DisplayName"), text("UninstallString"));
-            if hidden || name.is_empty() || uninstall.is_empty() || !text("ParentKeyName").is_empty() {
+            if hidden || name.is_empty() || !text("ParentKeyName").is_empty() {
+                continue;
+            }
+            let listed_location = listed_folder(&text("InstallLocation"));
+            if uninstall.is_empty() && listed_location.as_ref().is_none_or(|p| p.exists()) {
                 continue;
             }
             if out.iter().any(|a| a.name == name && a.uninstall == uninstall) {
                 continue;
             }
-            let location = own_folder(&text("InstallLocation"));
+            let location = listed_location.as_ref().filter(|p| p.is_dir()).cloned();
             let icon = {
                 let display = text("DisplayIcon");
                 if !display.is_empty() {
@@ -75,7 +88,7 @@ fn read_all() -> Vec<InstalledApp> {
             } else {
                 String::new()
             };
-            out.push(InstalledApp {
+            let mut app = InstalledApp {
                 size: u64::from(key.get_value::<u32, _>("EstimatedSize").unwrap_or(0)) * 1024,
                 publisher: text("Publisher"),
                 measured: false,
@@ -84,10 +97,55 @@ fn read_all() -> Vec<InstalledApp> {
                 uninstall,
                 installed,
                 icon,
-            });
+                hive_machine,
+                wow64,
+                key_name,
+                listed_location,
+                broken: None,
+            };
+            app.broken = broken_reason(&app);
+            out.push(app);
         }
     }
     out
+}
+
+fn listed_folder(path: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(path.trim().trim_matches('"').trim_end_matches('\\'));
+    let name = p.file_name()?.to_string_lossy().to_lowercase();
+    let shared = ["windows", "system32", "program files", "program files (x86)", "programdata", "users", "common files"];
+    (p.is_absolute() && !shared.contains(&name.as_str())).then_some(p)
+}
+
+pub fn broken_reason(app: &InstalledApp) -> Option<String> {
+    let folder_gone = app.listed_location.as_ref().is_some_and(|p| !p.exists());
+    if folder_gone {
+        return Some("The install folder is missing.".into());
+    }
+    if app.location.is_some() {
+        return None;
+    }
+    if app.uninstall.trim().is_empty() {
+        return Some("No uninstaller is registered.".into());
+    }
+    if uninstaller_missing(&app.uninstall) && !package_cache_uninstaller(&app.uninstall) {
+        return Some("The uninstaller is missing.".into());
+    }
+    None
+}
+
+fn package_cache_uninstaller(command: &str) -> bool {
+    split_command(command).0.to_ascii_lowercase().contains(r"\package cache\")
+}
+
+fn uninstaller_missing(command: &str) -> bool {
+    let (file, _) = split_command(command);
+    let lower = file.to_ascii_lowercase();
+    if lower.contains("msiexec") || lower.contains("://") || lower.ends_with("rundll32.exe") {
+        return false;
+    }
+    let path = PathBuf::from(file.trim_matches('"'));
+    path.is_absolute() && !path.exists()
 }
 
 /// Install folders claimed by registered apps. Does not measure folder sizes.
@@ -147,8 +205,118 @@ fn split_command(command: &str) -> (String, String) {
 }
 
 pub fn uninstall(app: &InstalledApp) -> Result<(), String> {
+    if app.uninstall.trim().is_empty() {
+        return Err("This listing has no uninstaller.".into());
+    }
     let (file, args) = split_command(&app.uninstall);
     shell_open("open", &file, &args)
+}
+
+#[derive(Serialize, Deserialize)]
+struct ListingBackup {
+    machine: bool,
+    wow64: bool,
+    key_name: String,
+    values: Vec<SavedValue>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedValue {
+    name: String,
+    vtype: u32,
+    bytes: Vec<u8>,
+}
+
+fn uninstall_parent(machine: bool, wow64: bool, access: u32) -> Result<RegKey, String> {
+    let hive = if machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+    let path = if wow64 {
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+    } else {
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    };
+    RegKey::predef(hive).open_subkey_with_flags(path, access).map_err(|e| {
+        if machine {
+            format!("Changing a system uninstall listing needs administrator rights: {e}")
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+fn type_code(vtype: RegType) -> u32 {
+    match vtype {
+        REG_SZ => 1,
+        REG_EXPAND_SZ => 2,
+        REG_BINARY => 3,
+        REG_DWORD => 4,
+        REG_MULTI_SZ => 7,
+        REG_QWORD => 11,
+        _ => 3,
+    }
+}
+
+fn type_from(code: u32) -> RegType {
+    match code {
+        1 => REG_SZ,
+        2 => REG_EXPAND_SZ,
+        4 => REG_DWORD,
+        7 => REG_MULTI_SZ,
+        11 => REG_QWORD,
+        _ => REG_BINARY,
+    }
+}
+
+/// Remove one broken Uninstall listing after writing a backup History can restore.
+pub fn remove_listing(app: &InstalledApp) -> Result<(), String> {
+    if app.broken.is_none() {
+        return Err("Only a broken uninstall listing can be removed here.".into());
+    }
+    if app.key_name.is_empty() {
+        return Err("This listing has no registry key.".into());
+    }
+    let parent = uninstall_parent(app.hive_machine, app.wow64, KEY_READ | KEY_WRITE)?;
+    let key = parent.open_subkey_with_flags(&app.key_name, KEY_READ).map_err(|e| e.to_string())?;
+    let mut values = Vec::new();
+    for item in key.enum_values().flatten() {
+        let raw = key.get_raw_value(&item.0).map_err(|e| e.to_string())?;
+        values.push(SavedValue { name: item.0, vtype: type_code(raw.vtype), bytes: raw.bytes });
+    }
+    let backup = ListingBackup {
+        machine: app.hive_machine,
+        wow64: app.wow64,
+        key_name: app.key_name.clone(),
+        values,
+    };
+    let text = serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?;
+    let dir = crate::brand::data_dir().join("uninstall-backups");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe: String = app.key_name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    fs::write(dir.join(format!("{safe}.json")), &text).map_err(|e| e.to_string())?;
+    parent.delete_subkey_all(&app.key_name).map_err(|e| e.to_string())?;
+    let mut entry = Entry {
+        id: 0,
+        when: now_string(),
+        title: app.name.clone(),
+        action: Action::RemoveListing,
+        from: PathBuf::from(&app.key_name),
+        to: None,
+        size: 0,
+        linked: false,
+        changes: vec![Change::UninstallKey { backup: text }],
+        status: Status::Done,
+    };
+    history::put(&mut entry)
+}
+
+pub fn restore_listing(text: &str) -> Result<(), String> {
+    let backup: ListingBackup = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let parent = uninstall_parent(backup.machine, backup.wow64, KEY_WRITE)?;
+    let (key, _) = parent.create_subkey(&backup.key_name).map_err(|e| e.to_string())?;
+    for value in backup.values {
+        key.set_raw_value(&value.name, &RegValue { bytes: value.bytes, vtype: type_from(value.vtype) })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -291,6 +459,51 @@ mod tests {
         assert!(!folder_matches("Microsoft", "Word"));
         assert!(!folder_matches("App", "Application"));
         assert!(!name_matches("Microsoft", "word", ""));
+        assert!(uninstaller_missing(r"C:\Definitely Missing\unins000.exe"));
+        assert!(!uninstaller_missing("MsiExec.exe /X{AB-1}"));
+        assert!(!uninstaller_missing("steam://uninstall/42"));
+        let installed = InstalledApp {
+            name: "Still Here".into(),
+            uninstall: r"C:\Definitely Missing\unins000.exe".into(),
+            location: Some(std::env::temp_dir()),
+            listed_location: Some(std::env::temp_dir()),
+            ..Default::default()
+        };
+        assert!(broken_reason(&installed).is_none());
+        let gone = InstalledApp {
+            name: "Gone".into(),
+            uninstall: r"C:\Definitely Missing\unins000.exe".into(),
+            listed_location: Some(PathBuf::from(r"C:\Definitely Missing\GoneApp")),
+            ..Default::default()
+        };
+        assert_eq!(broken_reason(&gone).as_deref(), Some("The install folder is missing."));
+    }
+
+    #[test]
+    fn broken_listing_can_be_removed_and_restored() {
+        let key_name = "DiskWiseBrokenTest";
+        let parent = uninstall_parent(false, false, KEY_READ | KEY_WRITE).unwrap();
+        let _ = parent.delete_subkey_all(key_name);
+        let (key, _) = parent.create_subkey(key_name).unwrap();
+        key.set_value("DisplayName", &"DiskWise Broken Test").unwrap();
+        key.set_value("UninstallString", &r"C:\Definitely Missing\unins000.exe").unwrap();
+        let app = read_all()
+            .into_iter()
+            .find(|a| a.key_name == key_name)
+            .expect("test listing");
+        assert_eq!(app.broken.as_deref(), Some("The uninstaller is missing."));
+        remove_listing(&app).unwrap();
+        assert!(read_all().into_iter().all(|a| a.key_name != key_name));
+        let backup = fs::read_to_string(crate::brand::data_dir().join("uninstall-backups").join("DiskWiseBrokenTest.json")).unwrap();
+        restore_listing(&backup).unwrap();
+        assert!(read_all().into_iter().any(|a| a.key_name == key_name));
+        let _ = parent.delete_subkey_all(key_name);
+        if let Ok(entries) = history::load() {
+            for entry in entries.into_iter().filter(|e| e.title == "DiskWise Broken Test") {
+                let _ = history::remove(entry.id);
+            }
+        }
+        let _ = fs::remove_file(crate::brand::data_dir().join("uninstall-backups").join("DiskWiseBrokenTest.json"));
     }
 
     #[test]

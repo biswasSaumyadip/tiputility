@@ -34,6 +34,7 @@ impl Entry {
             && (self.action == Action::Move
                 || self.action == Action::StartupOff
                 || self.action == Action::ServiceOff
+                || self.action == Action::RemoveListing
                 || !self.changes.is_empty())
     }
 }

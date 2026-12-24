@@ -21,6 +21,8 @@ pub enum Action {
     SetVisualFx,
     ServiceOff,
     ServiceOn,
+    /// Remove one broken Uninstall listing after a backup.
+    RemoveListing,
 }
 
 impl Action {
@@ -41,6 +43,7 @@ impl Action {
             Self::SetVisualFx => "Apply",
             Self::ServiceOff => "Disable",
             Self::ServiceOn => "Enable",
+            Self::RemoveListing => "Remove listing",
         }
     }
 }

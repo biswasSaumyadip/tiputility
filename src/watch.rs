@@ -86,12 +86,12 @@ fn set_stage(state: Option<&Arc<Mutex<LeftoverState>>>, text: impl Into<String>)
 fn collect_leftovers(state: Option<&Arc<Mutex<LeftoverState>>>) -> Vec<Suggestion> {
     set_stage(state, "Reading installed apps");
     let installed = apps::install_locations();
-    let roots = [
-        PathBuf::from(r"C:\Program Files"),
-        PathBuf::from(r"C:\Program Files (x86)"),
-        local_appdata().join("Programs"),
-        program_data(),
-    ];
+    let mut roots = vec![local_appdata().join("Programs"), program_data()];
+    for drive in crate::winutil::list_drives() {
+        let root = crate::winutil::drive_root(drive.letter);
+        roots.push(root.join("Program Files"));
+        roots.push(root.join("Program Files (x86)"));
+    }
     let mut out = Vec::new();
     for root in roots {
         set_stage(state, format!("Checking {}", root.display()));

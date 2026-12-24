@@ -16,7 +16,7 @@ Double-click `run.bat`, or:
 - **Clean up** — caches, browser leftovers, folders, large files, and Windows items. Each row can be cleaned, moved, recycled, or deleted.
 - **Duplicates** — extra copies of the same personal file. Recycle extras after you choose which copy to keep.
 - **Space explorer** — every folder on the selected drive, largest first.
-- **Installed apps** — sort by size, see each app's own icon, and open its uninstaller. After uninstall, leftover folders are listed for review. Recycle Bin is the default. Protected folders are shown and left alone.
+- **Installed apps** — sort by size, see each app's own icon, and open its uninstaller. After uninstall, leftover folders are listed for review. Recycle Bin is the default. Protected folders are shown and left alone. Broken uninstall listings and orphaned install folders are listed separately. Removing a broken listing keeps a backup.
 - **Recover** — Windows leftovers, old installers, empty folders, file types, WinSxS cleanup, and WSL/Docker compact.
 - **Watch** — folders that grew, leftover install folders, and interrupted moves.
 - **Locks** — see which app has a file open. Close that app only after you confirm.

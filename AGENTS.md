@@ -15,6 +15,7 @@ Read the current sources before editing. Do not invent APIs, paths, or Windows b
 - Service actions are Disable/Enable with a backup of the previous start type. Do not disable protected Windows services.
 - Privacy cleanup must never list passwords or bookmarks. Activity history may touch only ActivitiesCache.db files.
 - Closing a locking app needs a confirm dialog. Never close critical Windows processes, Explorer, or DiskWise itself.
+- Broken uninstall listings may be removed only after Review, and only with a backup History can restore. Do not add a general registry cleaner.
 
 ## Build
 

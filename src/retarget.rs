@@ -32,6 +32,8 @@ pub enum Change {
     Startup { backup: String },
     /// Previous start type of a service DiskWise disabled.
     Service { name: String, start: u32 },
+    /// JSON backup of one Uninstall listing DiskWise removed.
+    UninstallKey { backup: String },
 }
 
 // ---- Environment -------------------------------------------------------------------------
@@ -435,6 +437,7 @@ fn revert_one(change: &Change) -> Result<(), String> {
         }
         Change::Startup { backup } => crate::startup::restore_backup(backup),
         Change::Service { name, start } => crate::services::restore_start(name, *start),
+        Change::UninstallKey { backup } => crate::apps::restore_listing(backup),
         Change::File { path, old, new } => {
             if fs::read_to_string(path).ok().as_deref() != Some(new) {
                 return Err(format!("{} was edited since, so it was left alone.", path.display()));

@@ -148,7 +148,7 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         Action::Delete => (can_modify(&item.path) || can_clean(&item.path)) && explorer_prefix_ok(item),
         Action::EmptyBin | Action::HibernateOff | Action::DismCleanup | Action::Compact
         | Action::ClearClipboard | Action::SetPowerPlan | Action::SetVisualFx => !scheduled,
-        Action::StartupOff | Action::StartupOn | Action::ServiceOff | Action::ServiceOn => false,
+        Action::StartupOff | Action::StartupOn | Action::ServiceOff | Action::ServiceOn | Action::RemoveListing => false,
     };
     if !allowed {
         return Err("This location is protected.".into());
@@ -262,6 +262,9 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         }
         Action::ServiceOff | Action::ServiceOn => {
             return Err("Service changes use the Services page.".into());
+        }
+        Action::RemoveListing => {
+            return Err("Broken uninstall listings are removed from Installed apps.".into());
         }
     }
     Ok(())
@@ -528,7 +531,7 @@ mod tests {
         let rep = begin(&Default::default(), 0);
         let opts = Options { dest: None, link: false, redirect_caches: false, dry_run: true };
         let ids = vec!["test".into()];
-        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle, Action::DismCleanup, Action::Compact, Action::ClearClipboard, Action::SetPowerPlan, Action::SetVisualFx] {
+        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle, Action::DismCleanup, Action::Compact, Action::ClearClipboard, Action::SetPowerPlan, Action::SetVisualFx, Action::RemoveListing] {
             let mut s = item(crate::winutil::local_appdata().join("Temp"), action);
             s.options = vec![action];
             let r = apply(&rep, &s, &opts, true, &ids);

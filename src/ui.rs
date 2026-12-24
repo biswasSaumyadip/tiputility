@@ -163,6 +163,9 @@ pub struct App {
     app_sort: AppSort,
     app_search: String,
     removing: Option<InstalledApp>,
+    listing_pending: Option<InstalledApp>,
+    app_broken_only: bool,
+    app_orphans: bool,
     last_uninstalled: Option<InstalledApp>,
     app_leftovers: Vec<Suggestion>,
     app_leftover_scan: Arc<Mutex<AppLeftoverState>>,
@@ -255,6 +258,9 @@ impl App {
             app_sort: AppSort::Size,
             app_search: String::new(),
             removing: None,
+            listing_pending: None,
+            app_broken_only: false,
+            app_orphans: false,
             last_uninstalled: None,
             app_leftovers: Vec::new(),
             app_leftover_scan: Default::default(),
@@ -745,6 +751,7 @@ impl eframe::App for App {
             });
         self.confirm_dialog(ctx);
         self.uninstall_dialog(ctx);
+        self.listing_dialog(ctx);
         self.undo_dialog(ctx);
         self.startup_dialog(ctx);
         self.service_dialog(ctx);
@@ -1084,7 +1091,11 @@ impl App {
         } else if self.page == Page::Recover {
             self.recover.iter().filter(|i| i.selected).cloned().collect()
         } else if self.page == Page::Apps {
-            self.app_leftovers.iter().filter(|i| i.selected).cloned().collect()
+            let mut chosen: Vec<_> = self.app_leftovers.iter().filter(|i| i.selected).cloned().collect();
+            if self.app_orphans {
+                chosen.extend(self.watch_leftovers.iter().filter(|i| i.selected).cloned());
+            }
+            chosen
         } else if matches!(self.page, Page::PrivacyBrowser | Page::PrivacyTraces | Page::Power) {
             self.privacy.iter().filter(|i| i.selected).cloned().collect()
         } else {
@@ -1110,6 +1121,7 @@ impl App {
                             self.recover.iter_mut().for_each(|i| i.selected = false);
                             self.privacy.iter_mut().for_each(|i| i.selected = false);
                             self.app_leftovers.iter_mut().for_each(|i| i.selected = false);
+                            self.watch_leftovers.iter_mut().for_each(|i| i.selected = false);
                             for group in &mut self.dupe_groups {
                                 for file in &mut group.files {
                                     file.selected = false;
@@ -1337,6 +1349,12 @@ impl App {
             if ui.button("Store apps").on_hover_text("Open Windows Settings, where Store apps can be moved or removed").clicked() {
                 let _ = shell_open("open", "ms-settings:appsfeatures", "");
             }
+            if ui.button("Find orphaned folders").clicked() {
+                self.app_orphans = true;
+                if !lock(&self.leftover_scan).running {
+                    self.start_leftovers();
+                }
+            }
         });
         if refresh {
             self.icons.retain(|k, _| !k.starts_with("app:"));
@@ -1348,6 +1366,8 @@ impl App {
             for (sort, name) in [(AppSort::Size, "Size"), (AppSort::Name, "Name"), (AppSort::Date, "Newest")] {
                 ui.selectable_value(&mut self.app_sort, sort, name);
             }
+            ui.selectable_value(&mut self.app_broken_only, false, "All");
+            ui.selectable_value(&mut self.app_broken_only, true, "Broken");
             if running {
                 ui.spinner();
                 ui.label(RichText::new("Measuring").color(p.muted));
@@ -1391,14 +1411,49 @@ impl App {
             ui.add_space(8.0);
         }
 
+        if self.app_orphans {
+            let scanning = lock(&self.leftover_scan).running;
+            if scanning {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let stage = lock(&self.leftover_scan).stage.clone();
+                    ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+                });
+            } else if self.watch_loaded {
+                let n = self.watch_leftovers.len();
+                let text = if n == 0 {
+                    "No orphaned install folders stood out.".into()
+                } else if n == 1 {
+                    "Found 1 orphaned folder. Review before recycling.".into()
+                } else {
+                    format!("Found {n} orphaned folders. Review before recycling.")
+                };
+                ui.label(RichText::new(text).color(p.muted));
+                if n > 0 {
+                    let can_move = false;
+                    card(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (i, item) in self.watch_leftovers.iter_mut().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            item_row(ui, item, can_move);
+                        }
+                    });
+                }
+            }
+            ui.add_space(8.0);
+        }
+
         let needle = self.app_search.trim().to_lowercase();
         list.retain(|a| {
             let text = a.name.to_lowercase().contains(&needle) || a.publisher.to_lowercase().contains(&needle);
-            let on_drive = match &a.location {
-                Some(path) => drive_of(path) == Some(self.source),
-                None => self.source == 'C',
+            let on_drive = match a.location.as_ref().or(a.listed_location.as_ref()) {
+                Some(path) if path.exists() => drive_of(path) == Some(self.source),
+                Some(path) => a.broken.is_some() || drive_of(path) == Some(self.source),
+                None => self.source == 'C' || a.broken.is_some(),
             };
-            text && on_drive
+            text && on_drive && (!self.app_broken_only || a.broken.is_some())
         });
         match self.app_sort {
             AppSort::Size => list.sort_by_key(|a| std::cmp::Reverse(a.size)),
@@ -1413,7 +1468,7 @@ impl App {
                     ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
                 }
                 let inner = rect.shrink2(egui::vec2(10.0, 0.0));
-                let (rest, button) = inner.split_left_right_at_x(inner.right() - 104.0);
+                let (rest, button) = inner.split_left_right_at_x(inner.right() - 128.0);
                 let (rest, size) = rest.split_left_right_at_x(rest.right() - 90.0);
                 let (name, date) = rest.split_left_right_at_x(rest.right() - 100.0);
                 let (icon_rect, name) = name.split_left_right_at_x(name.left() + 28.0);
@@ -1425,7 +1480,8 @@ impl App {
                 cell(ui, icon_rect, Layout::left_to_right(Align::Center), |ui| {
                     Self::show_icon(ui, texture, '\u{E71D}');
                 });
-                two_lines(ui, name, &app.name, &app.publisher);
+                let subtitle = app.broken.clone().unwrap_or_else(|| app.publisher.clone());
+                two_lines(ui, name, &app.name, &subtitle);
                 cell(ui, date, Layout::left_to_right(Align::Center), |ui| {
                     ui.label(RichText::new(&app.installed).small().color(p.muted));
                 });
@@ -1440,7 +1496,11 @@ impl App {
                     }
                 });
                 cell(ui, button, Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Uninstall").clicked() {
+                    if app.broken.is_some() {
+                        if ui.button("Remove listing").clicked() {
+                            self.listing_pending = Some(app.clone());
+                        }
+                    } else if ui.button("Uninstall").clicked() {
                         self.removing = Some(app.clone());
                     }
                 });
@@ -1492,6 +1552,7 @@ impl App {
                         Action::SetVisualFx => "Changed appearance",
                         Action::ServiceOff => "Disabled",
                         Action::ServiceOn => "Enabled",
+                        Action::RemoveListing => "Removed listing",
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
@@ -2223,6 +2284,37 @@ impl App {
         }
     }
 
+    fn listing_dialog(&mut self, ctx: &egui::Context) {
+        let Some(app) = self.listing_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "listing", |ui| {
+            ui.label(strong(format!("Remove the listing for {}?", app.name), 20.0));
+            if let Some(reason) = &app.broken {
+                ui.label(reason);
+            }
+            ui.label("This removes only this broken uninstall entry. DiskWise keeps a backup, and History can put it back. Files are not deleted.");
+            if app.hive_machine && !self.admin {
+                ui.label("Removing a system listing needs administrator rights.");
+            }
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, "Remove listing").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            if let Err(e) = apps::remove_listing(&app) {
+                self.notice = Some(e);
+            } else {
+                self.history = history::load();
+                *lock(&self.apps) = AppsState::default();
+                self.start_apps();
+            }
+        }
+        if go || cancel || closed {
+            self.listing_pending = None;
+        }
+    }
+
     fn undo_dialog(&mut self, ctx: &egui::Context) {
         let Some(e) = self.undoing.clone() else { return };
         let (mut go, mut cancel) = (false, false);
@@ -2235,6 +2327,8 @@ impl App {
                 ui.label("This turns the startup item back on.");
             } else if e.action == Action::ServiceOff {
                 ui.label("This restores the service's previous start type.");
+            } else if e.action == Action::RemoveListing {
+                ui.label("This puts the uninstall listing back in Windows.");
             } else {
                 ui.label("New cache files will go to their original location again. Cleared files are not restored.");
             }
