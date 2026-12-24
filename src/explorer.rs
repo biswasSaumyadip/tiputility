@@ -155,6 +155,10 @@ pub fn list(dir: &Path, sizes: &Sizes) -> Vec<Row> {
     rows
 }
 
+pub fn read_dir(dir: &Path) -> std::io::Result<Vec<(PathBuf, bool, u64, bool)>> {
+    list_dir(dir)
+}
+
 fn list_dir(dir: &Path) -> std::io::Result<Vec<(PathBuf, bool, u64, bool)>> {
     let pattern = wide(dir.join("*"));
     let mut data = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };

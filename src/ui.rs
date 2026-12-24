@@ -158,6 +158,10 @@ pub struct App {
     dir: PathBuf,
     rows: Vec<explorer::Row>,
     rows_for: Option<PathBuf>,
+    search_text: String,
+    search_hits: Vec<crate::search::Hit>,
+    search_scan: Arc<Mutex<crate::search::SearchState>>,
+    search_gen: u64,
 
     apps: Arc<Mutex<AppsState>>,
     app_sort: AppSort,
@@ -256,6 +260,10 @@ impl App {
             dir: drive_root(source),
             rows: Vec::new(),
             rows_for: None,
+            search_text: String::new(),
+            search_hits: Vec::new(),
+            search_scan: Default::default(),
+            search_gen: 0,
             apps: Default::default(),
             app_sort: AppSort::Size,
             app_search: String::new(),
@@ -435,6 +443,22 @@ impl App {
         self.rows_for = None;
         let state = self.index.clone();
         thread::spawn(move || explorer::run_index(state, drive_root(drive), generation));
+        self.start_search_index();
+    }
+
+    fn start_search_index(&mut self) {
+        self.search_gen += 1;
+        let generation = self.search_gen;
+        let drive = self.source;
+        *lock(&self.search_scan) = crate::search::SearchState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            hits: None,
+        };
+        self.search_hits.clear();
+        let state = self.search_scan.clone();
+        thread::spawn(move || crate::search::run_index(state, drive, generation));
     }
 
     fn select_drive(&mut self, letter: char) {
@@ -452,6 +476,9 @@ impl App {
         self.rows.clear();
         self.rows_for = None;
         *lock(&self.index) = IndexState::default();
+        self.search_text.clear();
+        self.search_hits.clear();
+        *lock(&self.search_scan) = crate::search::SearchState::default();
         if self.dest == Some(letter) {
             self.dest = self
                 .drives
@@ -625,6 +652,14 @@ impl App {
             }
         }
         {
+            let mut search = lock(&self.search_scan);
+            if search.generation == self.search_gen {
+                if let Some(found) = search.hits.take() {
+                    self.search_hits = found;
+                }
+            }
+        }
+        {
             let mut startup = lock(&self.startup_scan);
             if startup.generation == self.startup_gen {
                 if let Some(found) = startup.result.take() {
@@ -716,6 +751,7 @@ impl App {
         let busy = running
             || lock(&self.scan).running
             || lock(&self.index).running
+            || lock(&self.search_scan).running
             || lock(&self.apps).running
             || lock(&self.dupes).running
             || lock(&self.recover_scan).running
@@ -1233,8 +1269,43 @@ impl App {
         Self::title(ui, "Space explorer", &format!("Folders on {}:, largest first. The map shows what fills this folder.", self.source), |ui| {
             refresh = ui.add_enabled(!running, egui::Button::new("Refresh")).clicked();
         });
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut self.search_text).hint_text("Search files and folders").desired_width(280.0).margin(Margin::symmetric(8, 6)));
+            if lock(&self.search_scan).running {
+                ui.spinner();
+                let stage = lock(&self.search_scan).stage.clone();
+                ui.label(RichText::new(stage).color(p.muted));
+            } else if !self.search_hits.is_empty() {
+                ui.label(RichText::new(format!("{} items indexed", self.search_hits.len())).small().color(p.muted));
+            }
+        });
         if refresh || (!running && sizes.is_none()) {
             self.start_index();
+        } else if !lock(&self.search_scan).running && self.search_hits.is_empty() {
+            self.start_search_index();
+        }
+        if self.search_text.trim().len() >= 2 {
+            let mut found = crate::search::query(&self.search_hits, &self.search_text);
+            if let Some(sizes) = sizes.as_ref() {
+                crate::search::apply_folder_sizes(&mut found, sizes);
+            }
+            ui.label(RichText::new(format!("{} matches", found.len())).color(p.muted));
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for hit in found {
+                    ui.horizontal(|ui| {
+                        if ui.link(&hit.name).clicked() {
+                            if hit.is_dir {
+                                self.dir = hit.path.clone();
+                                self.search_text.clear();
+                            } else {
+                                let _ = shell_open("open", "explorer.exe", &format!("/select,\"{}\"", hit.path.display()));
+                            }
+                        }
+                        ui.label(RichText::new(human(hit.size)).color(p.muted));
+                        ui.label(RichText::new(hit.path.display().to_string()).small().color(p.muted));
+                    });
+                }
+            });
             return;
         }
         let Some(sizes) = sizes else {
