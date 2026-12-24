@@ -18,6 +18,7 @@ mod perf;
 mod permissions;
 mod privacy;
 mod recover;
+mod reliability;
 mod relocate;
 mod repair;
 mod retarget;

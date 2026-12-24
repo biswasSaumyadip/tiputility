@@ -20,6 +20,7 @@ Read the current sources before editing. Do not invent APIs, paths, or Windows b
 - Telemetry changes are advertising ID, diagnostic data, tailored experiences, and inking/typing, with a backup. Touch only those known privacy values. Diagnostic data needs administrator rights. A Windows policy locks diagnostic data. Do not add a general registry cleaner.
 - Wi-Fi and USB history lists saved networks and USB devices. Forget a Wi-Fi network only after Review, with a backup History can restore. Never show or export a Wi-Fi password in the clear. Remove a USB history entry only after Review, only when the device is unplugged, and only with administrator rights. Do not add a general registry cleaner.
 - Optional features lists Windows features and turns one on or off only after Review, with a backup History can restore. Changing a feature needs administrator rights. Use only the listed feature name with DISM. Do not add a general registry cleaner.
+- Reliability is a read-only list of last boot, unexpected shutdowns, recent crashes, and disk errors. Do not clear event logs or crash dumps from this page.
 
 ## Build
 

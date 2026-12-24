@@ -28,6 +28,7 @@ use crate::schedule::{self, Settings};
 use crate::startup::{self, StartupItem};
 use crate::devices::{self, DeviceItem, DeviceState};
 use crate::optional::{self, FeatureItem, FeatureState};
+use crate::reliability::{self, ReliabilityItem, ReliabilityState};
 use crate::telemetry::{self, TelemetryItem, TelemetryState};
 use crate::theme::{self, bar, card, cell, palette, strong};
 use crate::winutil::{can_modify, drive_root, is_admin, list_drives, shell_open};
@@ -51,13 +52,14 @@ pub enum Page {
     PrivacyTelemetry,
     PrivacyDevices,
     OptionalFeatures,
+    Reliability,
     Services,
     Power,
     History,
     Settings,
 }
 
-const PAGES: [(Page, &str); 19] = [
+const PAGES: [(Page, &str); 20] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
@@ -73,6 +75,7 @@ const PAGES: [(Page, &str); 19] = [
     (Page::PrivacyTelemetry, "Telemetry"),
     (Page::PrivacyDevices, "Wi-Fi and USB"),
     (Page::OptionalFeatures, "Optional features"),
+    (Page::Reliability, "Reliability"),
     (Page::Services, "Services"),
     (Page::Power, "Power and appearance"),
     (Page::History, "History"),
@@ -119,6 +122,7 @@ const NAV: [NavGroup; 6] = [
     NavGroup {
         label: "System",
         pages: &[
+            (Page::Reliability, "Reliability"),
             (Page::OptionalFeatures, "Optional features"),
             (Page::History, "History"),
             (Page::Settings, "Settings"),
@@ -152,6 +156,7 @@ impl Page {
             Self::PrivacyTelemetry => '\u{E9D9}',
             Self::PrivacyDevices => '\u{E701}',
             Self::OptionalFeatures => '\u{E7B8}',
+            Self::Reliability => '\u{E95E}',
             Self::Services => '\u{E90F}',
             Self::Power => '\u{E945}',
             Self::History => '\u{E81C}',
@@ -322,6 +327,11 @@ pub struct App {
     feature_loaded: bool,
     feature_pending: Option<(FeatureItem, bool)>,
     feature_search: String,
+    reliability: Vec<ReliabilityItem>,
+    reliability_scan: Arc<Mutex<ReliabilityState>>,
+    reliability_gen: u64,
+    reliability_loaded: bool,
+    reliability_search: String,
     nav_reveal: bool,
 }
 
@@ -449,6 +459,11 @@ impl App {
             feature_loaded: false,
             feature_pending: None,
             feature_search: String::new(),
+            reliability: Vec::new(),
+            reliability_scan: Default::default(),
+            reliability_gen: 0,
+            reliability_loaded: false,
+            reliability_search: String::new(),
             nav_reveal: true,
         };
         let mut app = app;
@@ -591,6 +606,19 @@ impl App {
         };
         let state = self.feature_scan.clone();
         thread::spawn(move || optional::run_list(state, generation));
+    }
+
+    fn start_reliability(&mut self) {
+        self.reliability_gen += 1;
+        let generation = self.reliability_gen;
+        *lock(&self.reliability_scan) = ReliabilityState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.reliability_scan.clone();
+        thread::spawn(move || reliability::run_list(state, generation));
     }
 
     fn start_services(&mut self) {
@@ -909,6 +937,15 @@ impl App {
             }
         }
         {
+            let mut reliability = lock(&self.reliability_scan);
+            if reliability.generation == self.reliability_gen {
+                if let Some(found) = reliability.result.take() {
+                    self.reliability = found;
+                    self.reliability_loaded = true;
+                }
+            }
+        }
+        {
             let mut leftovers = lock(&self.app_leftover_scan);
             if leftovers.generation == self.app_leftover_gen {
                 if let Some(found) = leftovers.result.take() {
@@ -967,6 +1004,7 @@ impl App {
             self.telemetry_loaded = false;
             self.device_loaded = false;
             self.feature_loaded = false;
+            self.reliability_loaded = false;
             self.power_plans.clear();
             self.lock_holders.clear();
             if let Some(app) = self.last_uninstalled.clone() {
@@ -1003,6 +1041,7 @@ impl App {
             || lock(&self.telemetry_scan).running
             || lock(&self.device_scan).running
             || lock(&self.feature_scan).running
+            || lock(&self.reliability_scan).running
             || lock(&self.lock_scan).running
             || lock(&self.app_leftover_scan).running
             || !self.icon_pending.is_empty();
@@ -1045,6 +1084,7 @@ impl eframe::App for App {
                 Page::PrivacyTelemetry => self.telemetry_page(ui),
                 Page::PrivacyDevices => self.devices_page(ui),
                 Page::OptionalFeatures => self.features_page(ui),
+                Page::Reliability => self.reliability_page(ui),
                 Page::Services => self.services_page(ui),
                 Page::Power => self.power_page(ui),
                 Page::History => self.history_page(ui),
@@ -3634,6 +3674,86 @@ impl App {
         if go || cancel || closed {
             self.feature_pending = None;
         }
+    }
+
+    fn reliability_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.reliability_scan).running;
+        let mut refresh = false;
+        Self::title(ui, "Reliability", "Last boot, shutdowns, crashes, and disk errors.", |ui| {
+            refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
+        });
+        if !scanning && (refresh || !self.reliability_loaded) {
+            self.start_reliability();
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Reliability Monitor").clicked() {
+                let _ = shell_open("open", "perfmon.exe", "/rel");
+            }
+        });
+        ui.add_space(8.0);
+        ui.add(TextEdit::singleline(&mut self.reliability_search).hint_text("Search").desired_width(280.0));
+        ui.add_space(8.0);
+        let scanning = scanning || lock(&self.reliability_scan).running;
+        if scanning {
+            let stage = lock(&self.reliability_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.reliability.is_empty() {
+                return;
+            }
+        }
+        let needle = self.reliability_search.trim().to_lowercase();
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for kind in [
+                reliability::Kind::Boot,
+                reliability::Kind::Shutdown,
+                reliability::Kind::Crash,
+                reliability::Kind::Disk,
+            ] {
+                let rows: Vec<&ReliabilityItem> = self
+                    .reliability
+                    .iter()
+                    .filter(|item| item.kind == kind)
+                    .filter(|item| {
+                        if needle.is_empty() {
+                            return true;
+                        }
+                        format!("{} {} {}", item.name, item.detail, item.when)
+                            .to_lowercase()
+                            .contains(&needle)
+                    })
+                    .collect();
+                if !needle.is_empty() && rows.is_empty() {
+                    continue;
+                }
+                ui.label(strong(kind.label(), 14.0));
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if rows.is_empty() {
+                        ui.label(RichText::new("None found").color(p.muted));
+                        return;
+                    }
+                    for (i, item) in rows.iter().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), Sense::hover());
+                        let title = if item.detail.is_empty() || item.kind == reliability::Kind::Disk || item.kind == reliability::Kind::Shutdown {
+                            item.name.clone()
+                        } else {
+                            format!("{}  · {}", item.name, item.detail)
+                        };
+                        two_lines(ui, rect, &title, &item.when);
+                        if !item.detail.is_empty() && (item.kind == reliability::Kind::Disk || item.kind == reliability::Kind::Shutdown) {
+                            ui.interact(rect, Id::new(&item.id), Sense::hover()).on_hover_text(&item.detail);
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        });
     }
 
     fn repair_dialog(&mut self, ctx: &egui::Context) {

@@ -26,6 +26,7 @@ Double-click `run.bat`, or:
 - **Telemetry** — advertising ID, diagnostic data, tailored experiences, and inking and typing. Change a switch after you confirm. Diagnostic data needs administrator rights, and a Windows policy can lock it. History can undo a change.
 - **Wi-Fi and USB** — saved Wi-Fi networks and USB devices this PC has seen. Passwords stay hidden. Forget a network after you confirm. History can put a forgotten network back. USB history can be removed only when the device is unplugged, and only with administrator rights.
 - **Optional features** — Windows features such as WSL, Hyper-V, Sandbox, and .NET. Turn one on or off after you confirm. Changing a feature needs administrator rights, and Windows may ask for a restart. History can undo a change.
+- **Reliability** — last boot, unexpected shutdowns, recent crashes, and disk errors. This page only lists them. Crash dumps stay on Recover. Reliability Monitor opens from the page.
 - **Startup** — logon items, scheduled tasks, and Explorer add-ons. Disable or enable after you confirm. History can undo a disable. Winlogon stays locked.
 - **Services** — disable optional services. Windows services stay protected. History can undo a disable.
 - **Power and appearance** — power plans, UI effects, animations, and transparency.
