@@ -146,8 +146,9 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         Action::Clean => can_clean(&item.path) && explorer_prefix_ok(item),
         Action::Move | Action::Recycle => can_modify(&item.path),
         Action::Delete => (can_modify(&item.path) || can_clean(&item.path)) && explorer_prefix_ok(item),
-        Action::EmptyBin | Action::HibernateOff | Action::DismCleanup | Action::Compact => !scheduled,
-        Action::StartupOff | Action::StartupOn => false,
+        Action::EmptyBin | Action::HibernateOff | Action::DismCleanup | Action::Compact
+        | Action::ClearClipboard | Action::SetPowerPlan | Action::SetVisualFx => !scheduled,
+        Action::StartupOff | Action::StartupOn | Action::ServiceOff | Action::ServiceOn => false,
     };
     if !allowed {
         return Err("This location is protected.".into());
@@ -211,6 +212,20 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
             }
             record(rep, e);
         }
+        Action::ClearClipboard => {
+            crate::perf::clear_clipboard()?;
+            record(rep, entry(item, 0));
+        }
+        Action::SetPowerPlan => {
+            let id = item.id.strip_prefix("power:").ok_or("That power plan is not available.")?;
+            crate::perf::set_power_plan(id)?;
+            record(rep, entry(item, 0));
+        }
+        Action::SetVisualFx => {
+            let preset = crate::perf::parse_visual(&item.id).ok_or("That visual preset is not available.")?;
+            crate::perf::apply_visual(preset)?;
+            record(rep, entry(item, 0));
+        }
         Action::Delete => {
             let removed = match item.prefix {
                 Some(prefix) => {
@@ -221,7 +236,19 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
                         acc
                     })
                 }
-                None if item.path.is_file() => remove_tree(&item.path, None, false),
+                None if item.path.is_file() => {
+                    let mut removed = remove_tree(&item.path, None, false);
+                    if item.id.starts_with("activity:") {
+                        if let Some(dir) = item.path.parent() {
+                            for extra in ["ActivitiesCache.db-shm", "ActivitiesCache.db-wal"] {
+                                let r = remove_tree(&dir.join(extra), None, false);
+                                removed.bytes += r.bytes;
+                                removed.failed += r.failed;
+                            }
+                        }
+                    }
+                    removed
+                }
                 None => remove_tree(&item.path, None, item.contents_only),
             };
             let bytes = removed.bytes;
@@ -232,6 +259,9 @@ fn apply(rep: &Reporter, item: &Suggestion, opts: &Options, scheduled: bool, all
         Action::Move => move_item(rep, item, opts)?,
         Action::StartupOff | Action::StartupOn => {
             return Err("Startup changes use the Startup page.".into());
+        }
+        Action::ServiceOff | Action::ServiceOn => {
+            return Err("Service changes use the Services page.".into());
         }
     }
     Ok(())
@@ -486,7 +516,7 @@ mod tests {
         let rep = begin(&Default::default(), 0);
         let opts = Options { dest: None, link: false, redirect_caches: false, dry_run: true };
         let ids = vec!["test".into()];
-        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle, Action::DismCleanup, Action::Compact] {
+        for action in [Action::Delete, Action::Move, Action::EmptyBin, Action::HibernateOff, Action::Recycle, Action::DismCleanup, Action::Compact, Action::ClearClipboard, Action::SetPowerPlan, Action::SetVisualFx] {
             let mut s = item(crate::winutil::local_appdata().join("Temp"), action);
             s.options = vec![action];
             let r = apply(&rep, &s, &opts, true, &ids);

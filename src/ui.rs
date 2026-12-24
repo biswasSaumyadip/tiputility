@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -5,11 +6,15 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Align, CentralPanel, ComboBox, CornerRadius, Frame, Id, Label, Layout, Margin, Modal,
-    RichText, ScrollArea, Sense, SidePanel, TextEdit, TopBottomPanel, Ui, UiBuilder,
+    RichText, ScrollArea, Sense, SidePanel, TextEdit, TextureHandle, TopBottomPanel, Ui, UiBuilder,
 };
 
 use crate::apps::{self, AppsState, InstalledApp};
+use crate::browser;
 use crate::dupes::{self, DupeGroup, DupeState};
+use crate::perf::{self, PowerPlan};
+use crate::privacy::{self, PrivacyState};
+use crate::services::{self, ServiceItem, ServiceState};
 use crate::explorer::{self, IndexState};
 use crate::history::{self, Entry, Status};
 use crate::job::{run_job, run_undo, Confirm, Options};
@@ -33,11 +38,15 @@ pub enum Page {
     Startup,
     Recover,
     Watch,
+    PrivacyBrowser,
+    PrivacyTraces,
+    Services,
+    Power,
     History,
     Settings,
 }
 
-const PAGES: [(Page, &str); 10] = [
+const PAGES: [(Page, &str); 14] = [
     (Page::Overview, "Overview"),
     (Page::Clean, "Clean up"),
     (Page::Dupes, "Duplicates"),
@@ -46,13 +55,76 @@ const PAGES: [(Page, &str); 10] = [
     (Page::Startup, "Startup"),
     (Page::Recover, "Recover"),
     (Page::Watch, "Watch"),
+    (Page::PrivacyBrowser, "Browser privacy"),
+    (Page::PrivacyTraces, "Traces"),
+    (Page::Services, "Services"),
+    (Page::Power, "Power and appearance"),
     (Page::History, "History"),
     (Page::Settings, "Settings"),
+];
+
+struct NavGroup {
+    label: &'static str,
+    pages: &'static [(Page, &'static str)],
+}
+
+const NAV: [NavGroup; 6] = [
+    NavGroup { label: "", pages: &[(Page::Overview, "Overview")] },
+    NavGroup {
+        label: "Storage",
+        pages: &[
+            (Page::Clean, "Clean up"),
+            (Page::Recover, "Recover"),
+            (Page::Dupes, "Duplicates"),
+            (Page::Explore, "Space explorer"),
+            (Page::Watch, "Watch"),
+        ],
+    },
+    NavGroup { label: "", pages: &[(Page::Apps, "Installed apps")] },
+    NavGroup {
+        label: "Privacy",
+        pages: &[(Page::PrivacyBrowser, "Browser"), (Page::PrivacyTraces, "Traces")],
+    },
+    NavGroup {
+        label: "Performance",
+        pages: &[
+            (Page::Startup, "Startup"),
+            (Page::Services, "Services"),
+            (Page::Power, "Power and appearance"),
+        ],
+    },
+    NavGroup {
+        label: "System",
+        pages: &[(Page::History, "History"), (Page::Settings, "Settings")],
+    },
 ];
 
 impl Page {
     pub fn parse(name: &str) -> Option<Self> {
         PAGES.iter().find(|(_, label)| label.eq_ignore_ascii_case(name)).map(|(p, _)| *p)
+    }
+
+    fn group(self) -> Option<&'static str> {
+        NAV.iter().find(|g| g.pages.iter().any(|(p, _)| *p == self)).map(|g| g.label).filter(|l| !l.is_empty())
+    }
+
+    fn icon(self) -> char {
+        match self {
+            Self::Overview => '\u{E80F}',
+            Self::Clean => '\u{E74D}',
+            Self::Dupes => '\u{E8C8}',
+            Self::Explore => '\u{E8B7}',
+            Self::Apps => '\u{E71D}',
+            Self::Startup => '\u{E7E8}',
+            Self::Recover => '\u{E777}',
+            Self::Watch => '\u{E890}',
+            Self::PrivacyBrowser => '\u{E774}',
+            Self::PrivacyTraces => '\u{E81C}',
+            Self::Services => '\u{E90F}',
+            Self::Power => '\u{E945}',
+            Self::History => '\u{E81C}',
+            Self::Settings => '\u{E713}',
+        }
     }
 }
 
@@ -124,6 +196,20 @@ pub struct App {
     exclude_text: String,
     low_warned: bool,
     last_space_check: std::time::Instant,
+    nav_open: [bool; 6],
+    nav_page: Page,
+    privacy: Vec<Suggestion>,
+    privacy_scan: Arc<Mutex<PrivacyState>>,
+    privacy_gen: u64,
+    privacy_for: Option<Page>,
+    services: Vec<ServiceItem>,
+    service_scan: Arc<Mutex<ServiceState>>,
+    service_gen: u64,
+    service_loaded: bool,
+    service_pending: Option<(ServiceItem, bool)>,
+    service_search: String,
+    power_plans: Vec<PowerPlan>,
+    icons: HashMap<String, Option<TextureHandle>>,
 }
 
 impl App {
@@ -184,6 +270,20 @@ impl App {
             exclude_text: String::new(),
             low_warned: false,
             last_space_check: std::time::Instant::now(),
+            nav_open: [true, true, true, true, true, true],
+            nav_page: page,
+            privacy: Vec::new(),
+            privacy_scan: Default::default(),
+            privacy_gen: 0,
+            privacy_for: None,
+            services: Vec::new(),
+            service_scan: Default::default(),
+            service_gen: 0,
+            service_loaded: false,
+            service_pending: None,
+            service_search: String::new(),
+            power_plans: Vec::new(),
+            icons: HashMap::new(),
         };
         let mut app = app;
         app.exclude_text = app.settings.excludes.join("\n");
@@ -262,6 +362,32 @@ impl App {
         thread::spawn(move || startup::run_list(state, generation));
     }
 
+    fn start_privacy(&mut self, traces: bool) {
+        self.privacy_gen += 1;
+        let generation = self.privacy_gen;
+        *lock(&self.privacy_scan) = PrivacyState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.privacy_scan.clone();
+        thread::spawn(move || privacy::run_scan(state, traces, generation));
+    }
+
+    fn start_services(&mut self) {
+        self.service_gen += 1;
+        let generation = self.service_gen;
+        *lock(&self.service_scan) = ServiceState {
+            running: true,
+            generation,
+            stage: "Starting".into(),
+            result: None,
+        };
+        let state = self.service_scan.clone();
+        thread::spawn(move || services::run_list(state, generation));
+    }
+
     fn start_index(&mut self) {
         self.index_gen += 1;
         let generation = self.index_gen;
@@ -304,6 +430,28 @@ impl App {
             *s = AppsState { running: true, ..Default::default() };
             let state = self.apps.clone();
             thread::spawn(move || apps::run_load(state));
+        }
+    }
+
+    fn texture(&mut self, ctx: &egui::Context, key: &str, load: impl FnOnce() -> Option<crate::icon::RgbaIcon>) -> Option<TextureHandle> {
+        if !self.icons.contains_key(key) {
+            let handle = load().map(|icon| {
+                ctx.load_texture(
+                    key,
+                    egui::ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.pixels),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            self.icons.insert(key.to_string(), handle);
+        }
+        self.icons.get(key).cloned().flatten()
+    }
+
+    fn show_icon(ui: &mut Ui, texture: Option<TextureHandle>, fallback: char) {
+        if let Some(texture) = texture {
+            ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(egui::vec2(20.0, 20.0)));
+        } else {
+            ui.label(theme::icon(fallback, 14.0));
         }
     }
 
@@ -391,6 +539,23 @@ impl App {
                 }
             }
         }
+        {
+            let mut privacy = lock(&self.privacy_scan);
+            if privacy.generation == self.privacy_gen {
+                if let Some(found) = privacy.result.take() {
+                    self.privacy = found;
+                }
+            }
+        }
+        {
+            let mut services = lock(&self.service_scan);
+            if services.generation == self.service_gen {
+                if let Some(found) = services.result.take() {
+                    self.services = found;
+                    self.service_loaded = true;
+                }
+            }
+        }
         let running = lock(&self.job).running;
         if self.job_was_running && !running {
             self.drives = list_drives();
@@ -403,6 +568,10 @@ impl App {
             self.startup_loaded = false;
             self.interrupted = crate::repair::list();
             self.watch_loaded = false;
+            self.privacy.clear();
+            self.privacy_for = None;
+            self.service_loaded = false;
+            self.power_plans.clear();
         }
         if self.settings.tray_warn && self.last_space_check.elapsed() > Duration::from_secs(30) {
             self.last_space_check = std::time::Instant::now();
@@ -426,7 +595,9 @@ impl App {
             || lock(&self.dupes).running
             || lock(&self.recover_scan).running
             || lock(&self.leftover_scan).running
-            || lock(&self.startup_scan).running;
+            || lock(&self.startup_scan).running
+            || lock(&self.privacy_scan).running
+            || lock(&self.service_scan).running;
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -441,7 +612,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.sidebar(ctx);
-        if self.page == Page::Clean || self.page == Page::Dupes || self.page == Page::Recover {
+        if matches!(
+            self.page,
+            Page::Clean | Page::Dupes | Page::Recover | Page::PrivacyBrowser | Page::PrivacyTraces | Page::Power
+        ) {
             self.selection_bar(ctx);
         }
         let bg = ctx.style().visuals.panel_fill;
@@ -456,6 +630,10 @@ impl eframe::App for App {
                 Page::Startup => self.startup_page(ui),
                 Page::Recover => self.recover_page(ui),
                 Page::Watch => self.watch_page(ui),
+                Page::PrivacyBrowser => self.privacy_page(ui, false),
+                Page::PrivacyTraces => self.privacy_page(ui, true),
+                Page::Services => self.services_page(ui),
+                Page::Power => self.power_page(ui),
                 Page::History => self.history_page(ui),
                 Page::Settings => self.settings_page(ui),
             });
@@ -463,6 +641,7 @@ impl eframe::App for App {
         self.uninstall_dialog(ctx);
         self.undo_dialog(ctx);
         self.startup_dialog(ctx);
+        self.service_dialog(ctx);
         self.repair_dialog(ctx);
         self.job_dialog(ctx);
         self.notice_dialog(ctx);
@@ -474,7 +653,7 @@ impl eframe::App for App {
 impl App {
     fn sidebar(&mut self, ctx: &egui::Context) {
         SidePanel::left("nav")
-            .exact_width(212.0)
+            .exact_width(228.0)
             .resizable(false)
             .frame(Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
@@ -486,30 +665,44 @@ impl App {
                 });
                 ui.add_space(12.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
-                for (page, label) in PAGES {
-                    let selected = self.page == page;
-                    let size = egui::vec2(ui.available_width(), 36.0);
-                    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-                    if selected || r.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
-                    }
-                    if selected {
-                        let mark = egui::Rect::from_center_size(
-                            rect.left_center() + egui::vec2(2.0, 0.0),
-                            egui::vec2(3.0, 16.0),
-                        );
-                        ui.painter().rect_filled(mark, CornerRadius::same(2), p.accent);
-                    }
-                    cell(ui, rect.shrink2(egui::vec2(14.0, 0.0)), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(if selected { strong(label, 14.0) } else { RichText::new(label) });
-                    });
-                    r.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
-                    });
-                    if r.clicked() {
-                        self.page = page;
+                if self.nav_page != self.page {
+                    self.nav_page = self.page;
+                    if let Some(group) = self.page.group() {
+                        if let Some(i) = NAV.iter().position(|g| g.label == group) {
+                            self.nav_open[i] = true;
+                        }
                     }
                 }
+                ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 150.0).show(ui, |ui| {
+                    for (gi, group) in NAV.iter().enumerate() {
+                        if group.label.is_empty() {
+                            for (page, label) in group.pages {
+                                self.nav_item(ui, *page, label, false);
+                            }
+                            continue;
+                        }
+                        let open = self.nav_open[gi];
+                        let size = egui::vec2(ui.available_width(), 30.0);
+                        let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+                        if r.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+                        }
+                        let (mark, text) = rect.split_left_right_at_x(rect.left() + 18.0);
+                        theme::chevron(ui, mark, open, p.muted);
+                        cell(ui, text.shrink2(egui::vec2(4.0, 0.0)), Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(RichText::new(group.label).small().color(p.muted));
+                        });
+                        if r.clicked() {
+                            self.nav_open[gi] = !open;
+                        }
+                        if self.nav_open[gi] {
+                            for (page, label) in group.pages {
+                                self.nav_item(ui, *page, label, true);
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.add_space(4.0);
                     if self.admin {
@@ -526,9 +719,13 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         for d in self.drives.clone() {
                             let selected = d.letter == self.source;
-                            if ui.selectable_label(selected, format!("{}:", d.letter)).clicked() {
-                                self.select_drive(d.letter);
-                            }
+                            let texture = self.texture(ui.ctx(), &format!("drive:{}", d.letter), || crate::icon::from_drive(d.letter));
+                            ui.horizontal(|ui| {
+                                Self::show_icon(ui, texture, '\u{EDA2}');
+                                if ui.selectable_label(selected, format!("{}:", d.letter)).clicked() {
+                                    self.select_drive(d.letter);
+                                }
+                            });
                         }
                     });
                     if let Some(c) = self.drives.iter().find(|d| d.letter == self.source) {
@@ -539,6 +736,34 @@ impl App {
                     }
                 });
             });
+    }
+
+    fn nav_item(&mut self, ui: &mut Ui, page: Page, label: &str, nested: bool) {
+        let p = palette(ui);
+        let selected = self.page == page;
+        let size = egui::vec2(ui.available_width(), 34.0);
+        let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+        if selected || r.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+        }
+        if selected {
+            let mark = egui::Rect::from_center_size(
+                rect.left_center() + egui::vec2(2.0, 0.0),
+                egui::vec2(3.0, 16.0),
+            );
+            ui.painter().rect_filled(mark, CornerRadius::same(2), p.accent);
+        }
+        let inset = if nested { 22.0 } else { 12.0 };
+        cell(ui, rect.shrink2(egui::vec2(inset, 0.0)), Layout::left_to_right(Align::Center), |ui| {
+            let color = if selected { p.text } else { p.muted };
+            ui.label(theme::icon(page.icon(), 14.0).color(color));
+            ui.add_space(8.0);
+            ui.label(if selected { strong(label, 14.0) } else { RichText::new(label) });
+        });
+        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+        if r.clicked() {
+            self.page = page;
+        }
     }
 
     fn restart_as_admin(&mut self, ctx: &egui::Context) {
@@ -582,13 +807,15 @@ impl App {
         }
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut picked = None;
-            for d in &self.drives {
+            for d in self.drives.clone() {
                 let system = d.letter == 'C';
                 let selected = d.letter == self.source;
                 card(ui, |ui| {
                     let low = d.free < LOW_SPACE;
                     ui.horizontal(|ui| {
                         let title = if system { "Windows (C:)".into() } else { format!("Drive {}:", d.letter) };
+                        let texture = self.texture(ui.ctx(), &format!("drive:{}", d.letter), || crate::icon::from_drive(d.letter));
+                        Self::show_icon(ui, texture, '\u{EDA2}');
                         ui.label(strong(if selected { format!("{title}  · selected") } else { title }, 16.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let text = strong(format!("{} free", human(d.free)), 16.0);
@@ -639,7 +866,7 @@ impl App {
                     let (left, right) = rect.split_left_right_at_x(rect.right() - 130.0);
                     two_lines(ui, left, title, detail);
                     cell(ui, right, Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("›").size(18.0).color(p.muted));
+                        ui.label(theme::icon('\u{E76C}', 14.0).color(p.muted));
                         if let Some(size) = size {
                             ui.label(strong(human(size), 15.0));
                         }
@@ -698,8 +925,11 @@ impl App {
                 (Section::File, "Large files"),
                 (Section::Windows, "Windows"),
             ] {
-                let mut group: Vec<&mut Suggestion> =
-                    self.items.iter_mut().filter(|i| i.section == section).collect();
+                let mut group: Vec<&mut Suggestion> = self
+                    .items
+                    .iter_mut()
+                    .filter(|i| i.section == section && !(section == Section::Browser && browser::is_privacy_id(&i.id)))
+                    .collect();
                 if group.is_empty() {
                     continue;
                 }
@@ -724,6 +954,8 @@ impl App {
             dupes::extras(&self.dupe_groups)
         } else if self.page == Page::Recover {
             self.recover.iter().filter(|i| i.selected).cloned().collect()
+        } else if matches!(self.page, Page::PrivacyBrowser | Page::PrivacyTraces | Page::Power) {
+            self.privacy.iter().filter(|i| i.selected).cloned().collect()
         } else {
             self.items.iter().filter(|i| i.selected).cloned().collect()
         };
@@ -745,6 +977,7 @@ impl App {
                         if ui.button("Clear selection").clicked() {
                             self.items.iter_mut().for_each(|i| i.selected = false);
                             self.recover.iter_mut().for_each(|i| i.selected = false);
+                            self.privacy.iter_mut().for_each(|i| i.selected = false);
                             for group in &mut self.dupe_groups {
                                 for file in &mut group.files {
                                     file.selected = false;
@@ -862,7 +1095,7 @@ impl App {
             crumbs.reverse();
             for (i, c) in crumbs.iter().enumerate() {
                 if i > 0 {
-                    ui.label(RichText::new("›").color(p.muted));
+                    ui.label(theme::icon('\u{E76C}', 14.0).color(p.muted));
                 }
                 let name = c.file_name().map_or(format!("{}:", self.source).into(), |n| n.to_string_lossy());
                 if i + 1 == crumbs.len() {
@@ -960,6 +1193,7 @@ impl App {
             }
         });
         if refresh {
+            self.icons.retain(|k, _| !k.starts_with("app:"));
             self.start_apps();
         }
         ui.horizontal(|ui| {
@@ -1000,6 +1234,15 @@ impl App {
                 let (rest, button) = inner.split_left_right_at_x(inner.right() - 104.0);
                 let (rest, size) = rest.split_left_right_at_x(rest.right() - 90.0);
                 let (name, date) = rest.split_left_right_at_x(rest.right() - 100.0);
+                let (icon_rect, name) = name.split_left_right_at_x(name.left() + 28.0);
+                let texture = self.texture(
+                    ui.ctx(),
+                    &format!("app:{}:{}", app.name, app.uninstall),
+                    || crate::icon::from_app(&app.icon, &app.uninstall, app.location.as_deref()),
+                );
+                cell(ui, icon_rect, Layout::left_to_right(Align::Center), |ui| {
+                    Self::show_icon(ui, texture, '\u{E71D}');
+                });
                 two_lines(ui, name, &app.name, &app.publisher);
                 cell(ui, date, Layout::left_to_right(Align::Center), |ui| {
                     ui.label(RichText::new(&app.installed).small().color(p.muted));
@@ -1062,6 +1305,11 @@ impl App {
                         Action::StartupOn => "Enabled",
                         Action::DismCleanup => "Cleaned WinSxS",
                         Action::Compact => "Compacted",
+                        Action::ClearClipboard => "Cleared",
+                        Action::SetPowerPlan => "Changed power plan",
+                        Action::SetVisualFx => "Changed appearance",
+                        Action::ServiceOff => "Disabled",
+                        Action::ServiceOn => "Enabled",
                     };
                     let detail = match (&e.status, &e.to) {
                         (Status::InProgress, _) => format!(
@@ -1225,6 +1473,215 @@ impl App {
             self.startup_pending = Some(choice);
         }
     }
+}
+
+// ---- Privacy and performance -------------------------------------------------------------
+
+impl App {
+    fn privacy_page(&mut self, ui: &mut Ui, traces: bool) {
+        let p = palette(ui);
+        let scanning = lock(&self.privacy_scan).running;
+        let mut refresh = false;
+        let (title, detail) = if traces {
+            ("Traces", "Recent files, jump lists, clipboard, and activity history. Passwords and bookmarks are never touched.")
+        } else {
+            ("Browser privacy", "Cookies, history, and sessions. Close the browser first. Passwords and bookmarks stay.")
+        };
+        Self::title(ui, title, detail, |ui| {
+            refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
+        });
+        let page = if traces { Page::PrivacyTraces } else { Page::PrivacyBrowser };
+        if !scanning && (refresh || self.privacy_for != Some(page)) {
+            self.privacy.clear();
+            self.privacy_for = Some(page);
+            self.start_privacy(traces);
+        }
+        let scanning = scanning || lock(&self.privacy_scan).running;
+        if scanning {
+            let stage = lock(&self.privacy_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.privacy.is_empty() {
+                return;
+            }
+        } else if self.privacy.is_empty() {
+            ui.label(RichText::new("Nothing stood out.").color(p.muted));
+            return;
+        } else {
+            ui.label(RichText::new(format!("Found {} items.", self.privacy.len())).color(p.muted));
+        }
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, item) in self.privacy.iter_mut().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    item_row(ui, item, false);
+                }
+            });
+        });
+    }
+
+    fn services_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let scanning = lock(&self.service_scan).running;
+        let mut refresh = false;
+        Self::title(ui, "Services", "Disable only services you do not need. Windows services stay protected.", |ui| {
+            refresh = ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked();
+        });
+        if !scanning && (refresh || !self.service_loaded) {
+            self.start_services();
+        }
+        ui.add(TextEdit::singleline(&mut self.service_search).hint_text("Search services").desired_width(260.0));
+        ui.add_space(8.0);
+        let scanning = scanning || lock(&self.service_scan).running;
+        if scanning {
+            let stage = lock(&self.service_scan).stage.clone();
+            ui.label(RichText::new(format!("{stage}…")).color(p.muted));
+            ui.spinner();
+            if self.services.is_empty() {
+                return;
+            }
+        } else if self.service_loaded {
+            ui.label(RichText::new(format!("Found {} services.", self.services.len())).color(p.muted));
+        }
+        let needle = self.service_search.trim().to_lowercase();
+        let mut pending = None;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut shown = 0;
+                for item in &self.services {
+                    let text = format!("{} {}", item.display, item.name).to_lowercase();
+                    if !needle.is_empty() && !text.contains(&needle) {
+                        continue;
+                    }
+                    if shown > 0 {
+                        ui.separator();
+                    }
+                    shown += 1;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+                    let (rest, button) = rect.split_left_right_at_x(rect.right() - 100.0);
+                    let (text, risk) = rest.split_left_right_at_x(rest.right() - 90.0);
+                    two_lines(ui, text, &item.display, &format!("{}  {}", item.name, services::start_text(item)));
+                    cell(ui, risk, Layout::left_to_right(Align::Center), |ui| {
+                        let color = match item.risk {
+                            Risk::Low => p.muted,
+                            Risk::Medium => p.warn,
+                            Risk::High => p.danger,
+                        };
+                        ui.label(RichText::new(item.risk.label()).small().color(color)).on_hover_text(&item.path);
+                    });
+                    cell(ui, button, Layout::right_to_left(Align::Center), |ui| {
+                        if item.locked {
+                            ui.label(RichText::new("Protected").small().color(p.muted));
+                        } else if item.disabled() {
+                            if ui.button("Enable").clicked() {
+                                pending = Some((item.clone(), false));
+                            }
+                        } else if ui.button("Disable").clicked() {
+                            pending = Some((item.clone(), true));
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(choice) = pending {
+            self.service_pending = Some(choice);
+        }
+    }
+
+    fn power_page(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        Self::title(ui, "Power and appearance", "Change the power plan or visual effects. Nothing changes until you confirm.", |_| {});
+        if self.power_plans.is_empty() {
+            self.power_plans = perf::power_plans();
+        }
+        if self.privacy_for != Some(Page::Power) {
+            self.privacy = power_suggestions(&self.power_plans);
+            self.privacy_for = Some(Page::Power);
+        }
+        let (effects, animation, transparency) = perf::current_effects();
+        ui.label(RichText::new(format!(
+            "UI effects {}, animations {}, transparency {}.",
+            on_off(effects),
+            on_off(animation),
+            on_off(transparency)
+        )).color(p.muted));
+        ui.add_space(8.0);
+        ui.label(strong("Power plans", 15.0));
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, item) in self.privacy.iter_mut().filter(|s| s.id.starts_with("power:")).enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                item_row(ui, item, false);
+            }
+        });
+        ui.add_space(12.0);
+        ui.label(strong("Visual effects", 15.0));
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut first = true;
+            for item in self.privacy.iter_mut().filter(|s| s.id.starts_with("visual:")) {
+                if !first {
+                    ui.separator();
+                }
+                first = false;
+                item_row(ui, item, false);
+            }
+        });
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn power_suggestions(plans: &[PowerPlan]) -> Vec<Suggestion> {
+    let mut out = Vec::new();
+    for plan in plans {
+        out.push(Suggestion {
+            id: format!("power:{}", plan.id),
+            title: plan.name.clone(),
+            path: PathBuf::from(&plan.id),
+            detail: if plan.active { "Currently active.".into() } else { "Switch to this power plan.".into() },
+            size: 0,
+            risk: Risk::Low,
+            section: Section::Windows,
+            options: if plan.active { Vec::new() } else { vec![Action::SetPowerPlan] },
+            action: Action::SetPowerPlan,
+            selected: false,
+            contents_only: true,
+            prefix: None,
+            min_age_hours: 0,
+            link: false,
+        });
+    }
+    for (id, title, detail) in [
+        ("visual:appearance", "Best appearance", "Turns UI effects, animations, and transparency on."),
+        ("visual:performance", "Best performance", "Turns UI effects, animations, and transparency off."),
+    ] {
+        out.push(Suggestion {
+            id: id.into(),
+            title: title.into(),
+            path: PathBuf::from(id),
+            detail: detail.into(),
+            size: 0,
+            risk: Risk::Low,
+            section: Section::Windows,
+            options: vec![Action::SetVisualFx],
+            action: Action::SetVisualFx,
+            selected: false,
+            contents_only: true,
+            prefix: None,
+            min_age_hours: 0,
+            link: false,
+        });
+    }
+    out
 }
 
 // ---- Settings ----------------------------------------------------------------------------
@@ -1484,6 +1941,9 @@ impl App {
                     (Action::HibernateOff, "Turn off hibernation", ""),
                     (Action::DismCleanup, "Clean WinSxS with DISM", "Needs administrator rights. Some updates may no longer uninstall."),
                     (Action::Compact, "Compact WSL or Docker disks", "Close WSL and Docker first."),
+                    (Action::ClearClipboard, "Clear the clipboard", ""),
+                    (Action::SetPowerPlan, "Change the power plan", ""),
+                    (Action::SetVisualFx, "Change visual effects", ""),
                 ] {
                     if of(action).count() == 0 {
                         continue;
@@ -1586,6 +2046,8 @@ impl App {
                 ui.label("Close programs that use it first.");
             } else if e.action == Action::StartupOff {
                 ui.label("This turns the startup item back on.");
+            } else if e.action == Action::ServiceOff {
+                ui.label("This restores the service's previous start type.");
             } else {
                 ui.label("New cache files will go to their original location again. Cleared files are not restored.");
             }
@@ -1685,6 +2147,38 @@ impl App {
         }
         if go || cancel || closed {
             self.startup_pending = None;
+        }
+    }
+
+    fn service_dialog(&mut self, ctx: &egui::Context) {
+        let Some((item, disable)) = self.service_pending.clone() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let closed = dialog(ctx, "service", |ui| {
+            let verb = if disable { "Disable" } else { "Enable" };
+            ui.label(strong(format!("{verb} {}?", item.display), 20.0));
+            ui.label(&item.name);
+            ui.label(RichText::new(&item.path).small());
+            if item.risk != Risk::Low {
+                ui.label("This may be used by Windows or another app. Change it only if you know you do not need it.");
+            }
+            if disable {
+                ui.label("The service stays installed. DiskWise only changes its start type, and History can undo that.");
+            }
+            buttons(ui, |ui| {
+                go = theme::primary(ui, true, verb).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            let result = if disable { services::disable(&item) } else { services::enable(&item) };
+            if let Err(e) = result {
+                self.notice = Some(e);
+            }
+            self.service_loaded = false;
+            self.history = history::load();
+        }
+        if go || cancel || closed {
+            self.service_pending = None;
         }
     }
 

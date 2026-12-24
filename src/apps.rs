@@ -20,6 +20,8 @@ pub struct InstalledApp {
     pub uninstall: String,
     /// YYYY-MM-DD, or empty.
     pub installed: String,
+    /// DisplayIcon or uninstall path used to load the app icon.
+    pub icon: String,
 }
 
 #[derive(Default)]
@@ -58,6 +60,14 @@ fn read_all() -> Vec<InstalledApp> {
                 continue;
             }
             let location = own_folder(&text("InstallLocation"));
+            let icon = {
+                let display = text("DisplayIcon");
+                if !display.is_empty() {
+                    display
+                } else {
+                    split_command(&uninstall).0
+                }
+            };
             let date = text("InstallDate");
             let installed = if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
                 format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..])
@@ -72,6 +82,7 @@ fn read_all() -> Vec<InstalledApp> {
                 location,
                 uninstall,
                 installed,
+                icon,
             });
         }
     }

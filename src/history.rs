@@ -31,7 +31,10 @@ pub struct Entry {
 impl Entry {
     pub fn can_undo(&self) -> bool {
         self.status == Status::Done
-            && (self.action == Action::Move || self.action == Action::StartupOff || !self.changes.is_empty())
+            && (self.action == Action::Move
+                || self.action == Action::StartupOff
+                || self.action == Action::ServiceOff
+                || !self.changes.is_empty())
     }
 }
 

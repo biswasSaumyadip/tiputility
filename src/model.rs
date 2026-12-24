@@ -16,6 +16,11 @@ pub enum Action {
     StartupOn,
     DismCleanup,
     Compact,
+    ClearClipboard,
+    SetPowerPlan,
+    SetVisualFx,
+    ServiceOff,
+    ServiceOn,
 }
 
 impl Action {
@@ -31,6 +36,11 @@ impl Action {
             Self::StartupOn => "Enable",
             Self::DismCleanup => "Clean WinSxS",
             Self::Compact => "Compact",
+            Self::ClearClipboard => "Clear",
+            Self::SetPowerPlan => "Use this plan",
+            Self::SetVisualFx => "Apply",
+            Self::ServiceOff => "Disable",
+            Self::ServiceOn => "Enable",
         }
     }
 }

@@ -12,6 +12,8 @@ Read the current sources before editing. Do not invent APIs, paths, or Windows b
 - Browser cleanup must never list passwords or bookmarks.
 - Duplicate extras default to Recycle, not Delete.
 - Startup actions are Disable/Enable with a backup. Do not delete startup entries.
+- Service actions are Disable/Enable with a backup of the previous start type. Do not disable protected Windows services.
+- Privacy cleanup must never list passwords or bookmarks. Activity history may touch only ActivitiesCache.db files.
 
 ## Build
 

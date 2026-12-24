@@ -60,22 +60,45 @@ fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
+fn icons() -> FontFamily {
+    FontFamily::Name("icons".into())
+}
+
+fn load_font(fonts: &mut FontDefinitions, name: &str, file: &str) -> bool {
+    let Ok(bytes) = std::fs::read(crate::winutil::windows_dir().join("Fonts").join(file)) else {
+        return false;
+    };
+    fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+    true
+}
+
 pub fn install(ctx: &egui::Context) {
-    // Windows' own fonts, with egui's built-in ones as fallback.
+    // Windows' own fonts, with symbol and icon fonts plus egui's built-in ones as fallback.
     let mut fonts = FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     let mut strong = fallback.clone();
-    for (name, file, strong_font) in
-        [("segoe", "segoeui.ttf", false), ("segoe-semibold", "seguisb.ttf", true)]
-    {
-        if let Ok(bytes) = std::fs::read(crate::winutil::windows_dir().join("Fonts").join(file)) {
-            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-            if strong_font {
-                strong.insert(0, name.into());
-            } else if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-                list.insert(0, name.into());
-            }
+    if load_font(&mut fonts, "segoe", "segoeui.ttf") {
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            list.insert(0, "segoe".into());
         }
+        strong.insert(0, "segoe".into());
+    }
+    if load_font(&mut fonts, "segoe-semibold", "seguisb.ttf") {
+        strong.insert(0, "segoe-semibold".into());
+    }
+    // Segoe UI has no triangles or arrows, so those glyphs must come from a symbol font.
+    if load_font(&mut fonts, "segoe-symbol", "seguisym.ttf") {
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            list.insert(1.min(list.len()), "segoe-symbol".into());
+        }
+        strong.insert(1.min(strong.len()), "segoe-symbol".into());
+    }
+    if load_font(&mut fonts, "segoe-icons", "SegoeIcons.ttf") {
+        fonts.families.insert(icons(), vec!["segoe-icons".into()]);
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            list.push("segoe-icons".into());
+        }
+        strong.push("segoe-icons".into());
     }
     fonts.families.insert(semibold(), strong);
     ctx.set_fonts(fonts);
@@ -130,6 +153,28 @@ pub fn install(ctx: &egui::Context) {
 
 pub fn strong(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, semibold()))
+}
+
+pub fn icon(code: char, size: f32) -> RichText {
+    RichText::new(code.to_string()).font(FontId::new(size, icons()))
+}
+
+pub fn chevron(ui: &mut Ui, rect: Rect, open: bool, color: Color32) {
+    let c = rect.center();
+    let points = if open {
+        vec![
+            egui::pos2(c.x - 4.0, c.y - 2.0),
+            egui::pos2(c.x + 4.0, c.y - 2.0),
+            egui::pos2(c.x, c.y + 3.0),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - 2.0, c.y - 4.0),
+            egui::pos2(c.x - 2.0, c.y + 4.0),
+            egui::pos2(c.x + 3.0, c.y),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {

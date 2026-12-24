@@ -217,7 +217,20 @@ pub fn can_clean(path: &Path) -> bool {
     if static_cache_roots().iter().any(|root| is_under(&p, &lower(root))) {
         return true;
     }
+    if privacy_clean(&path, &p) {
+        return true;
+    }
     is_chromium_clean(&p) || is_firefox_clean(&p)
+}
+
+fn privacy_clean(path: &Path, p: &str) -> bool {
+    let recent = lower(&roaming_appdata().join(r"Microsoft\Windows\Recent"));
+    let clipboard = lower(&local_appdata().join(r"Microsoft\Windows\Clipboard"));
+    let history = lower(&local_appdata().join(r"Microsoft\Windows\History\History.IE5"));
+    if is_under(p, &recent) || is_under(p, &clipboard) || is_under(p, &history) {
+        return true;
+    }
+    crate::privacy::is_activity_cache(path)
 }
 
 /// Thumbnail cleanup may touch Explorer, but only files named thumbcache_*.
@@ -564,5 +577,12 @@ mod tests {
         assert!(can_clean(&windows_dir().join(r"Logs\CBS")));
         assert!(!can_clean(&windows_dir().join("System32")));
         assert!(!can_clean(&windows_dir().join("WinSxS")));
+        assert!(can_clean(&roaming_appdata().join(r"Microsoft\Windows\Recent")));
+        assert!(can_clean(&local_appdata().join(r"Microsoft\Windows\Clipboard")));
+        assert!(can_clean(&local_appdata().join(r"Microsoft\Windows\History\History.IE5")));
+        assert!(can_clean(&local_appdata().join(r"ConnectedDevicesPlatform\abc\ActivitiesCache.db")));
+        assert!(!can_clean(&local_appdata().join("ConnectedDevicesPlatform")));
+        assert!(!can_clean(&local_appdata().join(r"ConnectedDevicesPlatform\Connected Devices Platform certificates.sst")));
+        assert!(!can_clean(&roaming_appdata().join("Microsoft")));
     }
 }

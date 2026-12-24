@@ -16,12 +16,18 @@ Double-click `run.bat`, or:
 - **Clean up** — caches, browser leftovers, folders, large files, and Windows items. Each row can be cleaned, moved, recycled, or deleted.
 - **Duplicates** — extra copies of the same personal file. Recycle extras after you choose which copy to keep.
 - **Space explorer** — every folder on the selected drive, largest first.
-- **Installed apps** — sort by size and open each app's own uninstaller.
-- **Startup** — disable or enable items that launch with Windows. History can undo a disable.
+- **Installed apps** — sort by size, see each app's own icon, and open its uninstaller.
 - **Recover** — Windows leftovers, old installers, empty folders, file types, WinSxS cleanup, and WSL/Docker compact.
 - **Watch** — folders that grew, leftover install folders, and interrupted moves.
-- **History** — undo moves, cache redirects, and startup disables.
+- **Browser privacy** — cookies, history, and sessions. Passwords and bookmarks stay.
+- **Traces** — recent files, jump lists, clipboard, and activity history.
+- **Startup** — disable or enable items that launch with Windows. History can undo a disable.
+- **Services** — disable optional services. Windows services stay protected. History can undo a disable.
+- **Power and appearance** — power plans, UI effects, animations, and transparency.
+- **History** — undo moves, cache redirects, startup disables, and service disables.
 - **Settings** — dry run, scheduled cache cleanup, tray warnings, installer age, and excluded folders.
+
+The sidebar groups these as Storage, Privacy, Performance, and System.
 
 ## Defaults
 
