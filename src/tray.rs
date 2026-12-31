@@ -10,10 +10,13 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadIconW, RegisterClassW,
-    TranslateMessage, HWND_MESSAGE, IDI_APPLICATION, MSG, WM_APP, WNDCLASSW,
+    TranslateMessage, HICON, HWND_MESSAGE, IDI_APPLICATION, MSG, WM_APP, WNDCLASSW,
 };
+use windows_sys::core::PCWSTR;
 
 use crate::winutil::wide;
+
+const APP_ICON: PCWSTR = 1 as _;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -21,6 +24,17 @@ const TRAY_MSG: u32 = WM_APP + 21;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     DefWindowProcW(hwnd, msg, w, l)
+}
+
+fn app_icon() -> HICON {
+    unsafe {
+        let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), APP_ICON);
+        if icon.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        }
+    }
 }
 
 fn notify(info: Option<&str>) {
@@ -31,7 +45,7 @@ fn notify(info: Option<&str>) {
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         data.uCallbackMessage = TRAY_MSG;
-        data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        data.hIcon = app_icon();
         let tip = wide("DiskWise");
         for (i, c) in tip.iter().take(data.szTip.len() - 1).enumerate() {
             data.szTip[i] = *c;
@@ -88,7 +102,7 @@ pub fn start() {
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         data.uCallbackMessage = TRAY_MSG;
-        data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        data.hIcon = app_icon();
         let tip = wide("DiskWise");
         for (i, c) in tip.iter().take(data.szTip.len() - 1).enumerate() {
             data.szTip[i] = *c;

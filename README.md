@@ -12,9 +12,23 @@ Version 0.6.0. The crate name and the executable are `diskwise`.
 
 ## Run
 
-Double-click `run.bat`. It rebuilds `target\release\diskwise.exe` when `src` or `Cargo.toml` is newer than the exe, then starts it. If the build fails, the old exe is not started.
+Double-click `run.bat`. It rebuilds `target\release\diskwise.exe` when `src`, `assets`, `build.rs`, or `Cargo.toml` is newer than the exe, then starts it. If the build fails, the old exe is not started.
 
-Or build and start it yourself:
+## Install
+
+Build the setup exe with `build-installer.bat`. That rebuilds the release exe if needed, then writes `dist\DiskWise-Setup-0.6.0.exe`. Building the setup exe needs Inno Setup 6.
+
+Double-click `dist\DiskWise-Setup-0.6.0.exe`. It installs DiskWise for the current user in `%LOCALAPPDATA%\Programs\DiskWise` and does not need administrator rights. Setup copies `diskwise.exe` and the icon, adds a Start Menu shortcut, offers a Desktop shortcut, and registers DiskWise in Windows uninstall listings.
+
+If the `DiskWiseClean` scheduled task already exists, Setup points it at the installed exe. Setup does not turn scheduled cleanup on.
+
+Uninstall from Windows Settings. Uninstall removes the program files, shortcuts, uninstall listing, and the `DiskWiseClean` task. Settings and history stay in `%APPDATA%\DiskWise`.
+
+`install.bat` and `install.ps1` can still install without Inno Setup. `uninstall.bat` removes that script install.
+
+## Build from source
+
+Build and start it yourself:
 
 ```powershell
 $env:CARGO_HOME = "E:\cargo-home"
